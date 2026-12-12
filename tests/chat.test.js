@@ -3,6 +3,7 @@ import test from "node:test";
 import { createHmac } from "node:crypto";
 import { createApp } from "../server/app.js";
 import { openStore } from "../server/store.js";
+import { controlVisit } from "../server/campaigns.js";
 
 async function harness(t, { demo = false, env = {}, fetcher } = {}) {
   const db = openStore();
@@ -636,6 +637,230 @@ test("automatic routing sends handoffs to an available operator with the fewest 
   assert.deepEqual(
     new Set(results.map((item) => item.payload.thread.assignee)),
     new Set([me.id, other.id]),
+  );
+});
+
+test("campaign conditions, holdout, deduplication, custom flow and report work through the widget API", async (t) => {
+  const { client, login, db } = await harness(t);
+  const team = { cookie: (await login()).cookie };
+  const rule = {
+    id: "a".repeat(32),
+    name: "Расчёт для рекламы",
+    enabled: true,
+    template: "price",
+    prompt: "Посчитать стоимость?",
+    button: "Посчитать",
+    trigger: "event",
+    event: "estimate_started",
+    depth: 50,
+    delay: 3,
+    availability: "any",
+    display: "invite",
+    control: 35,
+    path: "/price",
+    source: "yandex",
+    utm: "sales",
+    flow: [{ question: "Какой объём?", options: [] }],
+  };
+  assert.equal(
+    (await client("PUT", "/api/team/settings", { campaigns: [rule] }, team))
+      .status,
+    200,
+  );
+  const meta = { path: "/price/b2b", source: "yandex", campaign: "sales" };
+  const signals = { seconds: 4, events: [rule.event] };
+  const candidates = Array.from({ length: 30 }, (_, i) =>
+    i.toString(16).padStart(32, "0"),
+  );
+  const treated = candidates.find(
+    (visit) => !controlVisit("main", rule, visit),
+  );
+  const withheld = candidates.find((visit) =>
+    controlVisit("main", rule, visit),
+  );
+  const giveOffer = (visit, extra = {}) =>
+    client("POST", "/api/widget/offer", {
+      meta,
+      signals,
+      visit,
+      rule: rule.id,
+      ...extra,
+    });
+  assert.equal(
+    (await giveOffer(treated, { signals: { seconds: 1 } })).payload,
+    null,
+  );
+  assert.equal(
+    (await giveOffer(treated, { meta: { ...meta, path: "/priceless" } }))
+      .payload,
+    null,
+  );
+  const preview = await client(
+    "POST",
+    "/api/team/campaigns/preview",
+    { rule, meta, signals },
+    team,
+  );
+  assert.equal(preview.payload.matches, true);
+  assert.equal(preview.payload.question.question, "Какой объём?");
+  const offer = (await giveOffer(treated)).payload;
+  const control = (await giveOffer(withheld)).payload;
+  assert.equal(offer.visible, true);
+  assert.equal(control.visible, false);
+  assert.deepEqual((await giveOffer(treated)).payload, offer);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM threads").get().n, 0);
+  const start = (visit, offerId) =>
+    client("POST", "/api/widget/threads", {
+      text: rule.button,
+      meta,
+      visit,
+      offerId,
+      acceptOffer: true,
+    });
+  const active = (await start(treated, offer.id)).payload;
+  const ref = "/api/widget/threads/" + active.id;
+  const guest = { authorization: "Bearer " + active.token };
+  assert.match(
+    (await client("GET", ref, null, guest)).payload.messages.at(-1).body,
+    /Какой объём/,
+  );
+  await client(
+    "POST",
+    ref + "/contact",
+    { contact: "lead@example.test" },
+    guest,
+  );
+  const organic = (await start(withheld, control.id)).payload;
+  assert.doesNotMatch(
+    (
+      await client("GET", "/api/widget/threads/" + organic.id, null, {
+        authorization: "Bearer " + organic.token,
+      })
+    ).payload.messages.at(-1).body,
+    /Какой объём/,
+  );
+  const report = (await client("GET", "/api/team/campaigns/report", null, team))
+    .payload;
+  assert.deepEqual(
+    report.map(({ control, eligible, chats, contacts }) => [
+      control,
+      eligible,
+      chats,
+      contacts,
+    ]),
+    [
+      [0, 1, 1, 1],
+      [1, 1, 1, 0],
+    ],
+  );
+});
+
+test("overdue tickets wait for an operator reply and capped assignments resume after closing", async (t) => {
+  const { client, login, db } = await harness(t);
+  const team = { cookie: (await login()).cookie };
+  assert.equal(
+    (
+      await client(
+        "PUT",
+        "/api/team/settings",
+        { autoAssign: true, maxOpenChats: 1, replyTarget: 1 },
+        team,
+      )
+    ).status,
+    200,
+  );
+  const post = () =>
+    client("POST", "/api/widget/threads", { text: "Позвать менеджера" });
+  const first = (await post()).payload.id;
+  const second = (await post()).payload.id;
+  const info = async (id) =>
+    (await client("GET", "/api/team/threads/" + id, null, team)).payload.thread;
+  assert.ok((await info(first)).assignee);
+  assert.equal((await info(second)).assignee, "");
+  db.prepare("UPDATE messages SET ts=? WHERE thread=? AND kind='visitor'").run(
+    Date.now() - 120000,
+    second,
+  );
+  const overdue = async () =>
+    (await client("GET", "/api/team/inbox?filter=overdue", null, team)).payload
+      .rows;
+  assert.deepEqual(
+    (await overdue()).map(({ id }) => id),
+    [second],
+  );
+  await client(
+    "POST",
+    "/api/team/threads/" + second + "/messages",
+    { text: "Заметка", note: true },
+    team,
+  );
+  assert.equal((await overdue()).length, 1);
+  await client(
+    "PATCH",
+    "/api/team/threads/" + first,
+    { status: "closed" },
+    team,
+  );
+  assert.ok((await info(second)).assignee);
+  await client(
+    "POST",
+    "/api/team/threads/" + second + "/messages",
+    { text: "Здравствуйте!" },
+    team,
+  );
+  assert.equal((await overdue()).length, 0);
+});
+
+test("open webhook signs lifecycle events, omits private fields and works with a 204 receiver", async (t) => {
+  const received = [];
+  const secret = "local-test-event-secret-123456";
+  const { client, integration, login } = await harness(t, {
+    env: {
+      OPENCHAT_EVENTS_URL: "https://receiver.example.test/events",
+      OPENCHAT_EVENTS_SECRET: secret,
+    },
+    fetcher: async (url, options) => {
+      assert.equal(url, "https://receiver.example.test/events");
+      const signature = createHmac("sha256", secret)
+        .update(options.body)
+        .digest("hex");
+      assert.equal(
+        options.headers["X-OpenChat-Signature"],
+        "sha256=" + signature,
+      );
+      const body = JSON.parse(options.body);
+      assert.equal(options.headers["Idempotency-Key"], body.id);
+      received.push(body);
+      return new Response(null, { status: 204 });
+    },
+  });
+  const team = { cookie: (await login()).cookie };
+  const started = (
+    await client("POST", "/api/widget/threads", { text: "Личная переписка" })
+  ).payload;
+  const visitor = { authorization: "Bearer " + started.token };
+  for (const contact of ["private@example.test", "updated@example.test"])
+    await client(
+      "POST",
+      "/api/widget/threads/" + started.id + "/contact",
+      { contact },
+      visitor,
+    );
+  const path = "/api/team/threads/" + started.id;
+  for (let i = 0; i < 2; i++)
+    await client("PATCH", path, { status: "closed" }, team);
+  await integration.tick();
+  assert.equal(received.length, 3);
+  assert.deepEqual(received.map(({ type }) => type).sort(), [
+    "conversation.closed",
+    "conversation.contact",
+    "conversation.started",
+  ]);
+  assert.ok(
+    received.every(
+      (event) =>
+        Object.keys(event).sort().join() === "at,channel,conversation,id,type",
+    ),
   );
 });
 

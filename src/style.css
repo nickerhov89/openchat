@@ -1170,6 +1170,32 @@ textarea {
 .avatar-editor {
   padding-top: 0.75rem;
 }
+.campaign-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+.campaign-report {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.campaign-report table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.campaign-report th,
+.campaign-report td {
+  padding: 0.4rem;
+  text-align: left;
+  border-bottom: 1px solid #e5e7eb;
+}
+.thread-tag.reply-overdue {
+  color: #9f1239;
+  background: #ffe4e6;
+}
+@media (max-width: 1050px) {
+  .campaign-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 @media (max-width: 540px) {
   .flow-choice {
     grid-template-columns: minmax(0, 1fr) auto;

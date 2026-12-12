@@ -37,6 +37,8 @@ function serviceUrl(value) {
 export function integrations(db, env, { demo, fetcher = fetch } = {}) {
   const crm = demo ? "" : serviceUrl(env.OPENCRM_URL);
   const metrika = demo ? "" : serviceUrl(env.OPENMETRIKA_URL);
+  const eventsUrl = demo ? "" : serviceUrl(env.OPENCHAT_EVENTS_URL);
+  const eventKey = env.OPENCHAT_EVENTS_SECRET;
   const pipeline = Number(env.OPENCRM_PIPELINE);
   const hasCrm = Boolean(
     crm && env.OPENCRM_KEY && Number.isSafeInteger(pipeline) && pipeline > 0,
@@ -75,6 +77,7 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
     telegramCustomers: tgCustomers,
     vk: Boolean(vk),
     crmOutcomes: crmHook,
+    events: Boolean(eventsUrl && /^[\w-]{24,128}$/.test(eventKey || "")),
   };
   let job;
   let stopped = false;
@@ -85,6 +88,17 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
     db.prepare(
       "INSERT OR IGNORE INTO outbox(id,thread,kind,payload,next) VALUES (?,?,?,?,?)",
     ).run(id, thread, kind, JSON.stringify(payload), Date.now());
+  }
+  function event(thread, type, key) {
+    if (!capabilities.events) return;
+    const id = "openchat:" + type + ":" + key;
+    enqueue(thread.id, "event", id, {
+      id,
+      type,
+      at: new Date().toISOString(),
+      conversation: thread.id,
+      channel: thread.channel,
+    });
   }
 
   function alert(thread, messageId, body) {
@@ -211,7 +225,10 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
     });
   }
 
-  async function request(url, { method = "POST", body, key, id } = {}) {
+  async function request(
+    url,
+    { method = "POST", body, key, id, signature } = {},
+  ) {
     let response;
     try {
       response = await fetcher(url, {
@@ -229,6 +246,7 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
             : {}),
           ...(key ? { Authorization: "Bearer " + key } : {}),
           ...(id ? { "Idempotency-Key": id } : {}),
+          ...(signature ? { "X-OpenChat-Signature": signature } : {}),
         },
         ...(body
           ? {
@@ -245,6 +263,10 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
       throw Object.assign(Error("Внешний сервис: HTTP " + response.status), {
         providerStatus: response.status,
       });
+    }
+    if (signature) {
+      await response.body?.cancel();
+      return;
     }
     return response.json().catch(() => {
       throw Error("Некорректный ответ внешнего сервиса");
@@ -279,7 +301,13 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
       });
       return;
     }
-    if (item.kind === "metrika") {
+    if (item.kind === "event") {
+      if (!capabilities.events) throw Error("Вебхук событий отключён");
+      const signature =
+        "sha256=" +
+        createHmac("sha256", eventKey).update(item.payload).digest("hex");
+      await request(eventsUrl, { body, id: item.id, signature });
+    } else if (item.kind === "metrika") {
       if (!hasMetrika) throw Error("Подключение OpenMetrika отключено");
       await request(
         metrika + "/api/sites/" + env.OPENMETRIKA_SITE + "/business/import",
@@ -523,6 +551,7 @@ export function integrations(db, env, { demo, fetcher = fetch } = {}) {
   return {
     capabilities,
     enqueue,
+    event,
     alert,
     replyToCustomer,
     lead,

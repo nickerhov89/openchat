@@ -26,6 +26,9 @@ export const defaults = {
   bookingUrl: "",
   qualificationPath: "",
   knowledge: [],
+  campaigns: [],
+  replyTarget: 0,
+  maxOpenChats: 0,
   autoLead: false,
   autoAssign: false,
   timezone: "Europe/Moscow",
@@ -98,6 +101,12 @@ export function openStore(filename = ":memory:") {
       name TEXT NOT NULL, payload BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS avatars(workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
       owner TEXT NOT NULL, image BLOB NOT NULL, version TEXT NOT NULL, PRIMARY KEY(workspace,owner));
+    CREATE TABLE IF NOT EXISTS campaign_visits(
+      id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      visit TEXT NOT NULL, rule TEXT NOT NULL, label TEXT NOT NULL, control INTEGER NOT NULL,
+      created INTEGER NOT NULL, thread TEXT REFERENCES threads(id) ON DELETE SET NULL,
+      UNIQUE(workspace,visit), UNIQUE(thread));
+    CREATE INDEX IF NOT EXISTS campaign_visits_window ON campaign_visits(workspace,created);
     CREATE TABLE IF NOT EXISTS online(workspace TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
       visitor TEXT NOT NULL, ts INTEGER NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(workspace,visitor));
     CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

@@ -52,3 +52,37 @@ export function followUp(intake, index, input) {
   const next = Number.isInteger(target) && target > index ? target : index + 1;
   return intake[next] ? next : "handoff";
 }
+import { text } from "./store.js";
+
+export function cleanIntake(value, invalid) {
+  if (!Array.isArray(value)) invalid("Ожидаются вопросы бота");
+  const flow = value.slice(0, 8).map((entry) => {
+    const question = text(entry?.question, 350);
+    const options = Array.isArray(entry?.options)
+      ? entry.options.slice(0, 6).map((option) => text(option, 100))
+      : [];
+    if (
+      !question ||
+      options.some((item) => !item) ||
+      new Set(options.map((item) => item.toLocaleLowerCase("ru"))).size !==
+        options.length
+    )
+      invalid("Заполните вопрос и уникальные варианты ответа");
+    return {
+      question,
+      options,
+      targets: options.map((_, index) => entry.targets?.[index] ?? ""),
+    };
+  });
+  flow.forEach(({ targets }, index) => {
+    if (
+      targets.some(
+        (target) =>
+          !["", "book", "handoff"].includes(target) &&
+          !(Number.isInteger(target) && target > index && target < flow.length),
+      )
+    )
+      invalid("Выберите следующий вопрос или действие");
+  });
+  return flow;
+}

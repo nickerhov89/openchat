@@ -35,6 +35,26 @@
     };
   };
   let requested = false;
+  let ready = false;
+  const events = new Set();
+  const sendSignals = () => {
+    const max = document.documentElement.scrollHeight - innerHeight;
+    emit({
+      type: "signals",
+      scroll: max > 0 ? Math.round((scrollY * 100) / max) : 0,
+      formActive: Boolean(document.activeElement?.closest("form")),
+      events: [...events],
+    });
+  };
+  let scheduled = false;
+  const scheduleSignals = () => {
+    if (!ready || scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      sendSignals();
+    });
+  };
   window.OpenChat = {
     open() {
       requested = true;
@@ -46,8 +66,23 @@
     },
     update() {
       emit({ type: "context", meta: context() });
+      scheduleSignals();
+    },
+    track(name) {
+      if (
+        typeof name !== "string" ||
+        !/^[a-z][a-z0-9_-]{0,39}$/i.test(name) ||
+        events.size >= 20
+      )
+        return;
+      events.add(name);
+      scheduleSignals();
     },
   };
+  window.addEventListener("scroll", scheduleSignals, { passive: true });
+  window.addEventListener("popstate", window.OpenChat.update);
+  document.addEventListener("focusin", scheduleSignals);
+  document.addEventListener("focusout", scheduleSignals);
   window.addEventListener("message", (event) => {
     if (
       event.source !== frame.contentWindow ||
@@ -57,7 +92,9 @@
       return;
     const { type } = event.data;
     if (type === "ready") {
+      ready = true;
       emit({ type: "context", meta: context() });
+      sendSignals();
       if (requested) emit({ type: "open" });
     }
     if (type === "size") {

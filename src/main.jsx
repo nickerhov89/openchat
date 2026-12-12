@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { Campaigns } from "./campaigns.jsx";
 import {
   ArrowDownLeft,
   ArrowLeft,
@@ -362,6 +363,7 @@ function Workspace({ session, logout }) {
     ["new", "Новые"],
     ["mine", "Мои"],
     ["closed", "Закрытые"],
+    ...(me.settings.replyTarget ? [["overdue", "Просрочены"]] : []),
   ];
   return (
     <div
@@ -551,6 +553,11 @@ function Workspace({ session, logout }) {
                       <b>{person(row)}</b>
                       <small>{row.last || "Диалог начат"}</small>
                       {row.tag && <span className="thread-tag">{row.tag}</span>}
+                      {Boolean(row.overdue) && (
+                        <span className="thread-tag reply-overdue">
+                          Ждёт ответа
+                        </span>
+                      )}
                     </span>
                     <span className="thread-meta">
                       <time>{short(row.updated)}</time>
@@ -1500,6 +1507,8 @@ function Settings({ me, action }) {
       form.bot = form.bot === "on";
       form.autoLead = form.autoLead === "on";
       form.autoAssign = form.autoAssign === "on";
+      form.replyTarget = Number(form.replyTarget);
+      form.maxOpenChats = Number(form.maxOpenChats);
       form.rules = form.rules
         .split("\n")
         .map((line) => {
@@ -1527,6 +1536,7 @@ function Settings({ me, action }) {
         {[
           ["widget", "Виджет"],
           ["automation", "Автоматизация"],
+          ["campaigns", "Сценарии"],
           ["team", "Команда"],
           ["integrations", "Интеграции"],
         ].map(([id, label]) => (
@@ -1658,6 +1668,18 @@ function Settings({ me, action }) {
           </div>
         </div>
       )}
+      {tab === "campaigns" && (
+        <Campaigns
+          settings={cfg}
+          templates={me.campaignTemplates}
+          editable={editable}
+          read={api}
+          save={(data) =>
+            action("/team/settings", "PUT", data, "Сценарии сохранены")
+          }
+          Editor={QualificationEditor}
+        />
+      )}
       {tab === "automation" && (
         <div className="config-card">
           <h2>Автоответы и передача заявки</h2>
@@ -1682,6 +1704,34 @@ function Settings({ me, action }) {
                   defaultChecked={cfg.autoAssign}
                 />
                 Назначать свободного оператора при передаче диалога
+              </label>
+              <label>
+                Срок ответа оператора, минут
+                <input
+                  name="replyTarget"
+                  type="number"
+                  min="0"
+                  max="1440"
+                  defaultValue={cfg.replyTarget}
+                  required
+                />
+                <small>
+                  Просрочка появится во входящих. Ноль отключает срок.
+                </small>
+              </label>
+              <label>
+                Лимит активных диалогов на оператора
+                <input
+                  name="maxOpenChats"
+                  type="number"
+                  min="0"
+                  max="100"
+                  defaultValue={cfg.maxOpenChats}
+                  required
+                />
+                <small>
+                  Учитывается при автоназначении. Ноль означает без лимита.
+                </small>
               </label>
               <label>
                 Правила бота
@@ -1920,6 +1970,11 @@ function Settings({ me, action }) {
               "OpenMetrika",
               "События воронки по идентификатору посетителя.",
               me.integrations.metrika,
+            ],
+            [
+              "Вебхук событий",
+              "Подписанные события начала диалога, получения контакта и закрытия.",
+              me.integrations.events,
             ],
           ].map(([label, description, on]) => (
             <div className="config-card" key={label}>

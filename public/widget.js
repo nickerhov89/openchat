@@ -1,3 +1,5 @@
+import { matchingCampaign } from "./campaign-rules.js";
+
 (() => {
   const $ = (id) => document.getElementById(id);
   const parentOrigin =
@@ -29,6 +31,13 @@
     meta = {},
     rendered = "",
     busy = false;
+  let offer = null;
+  let offered = get("offer");
+  let evaluating = false;
+  let retryOfferAfter = 0;
+  let since = Date.now();
+  let receivedSignals = false;
+  let signals = { scroll: 0, formActive: false, events: [] };
   const post = (message) =>
     parent.postMessage({ openchat: true, ...message }, parentOrigin);
   const size = (mode) => post({ type: "size", size: mode });
@@ -64,7 +73,7 @@
     return response;
   }
 
-  function open(value) {
+  function open(value, focus = true) {
     opened = value;
     if (value) clearTimeout(inviteTimer);
     select($("panel"), value);
@@ -74,7 +83,7 @@
     if (value) {
       if (!conversation) restoreWelcome();
       void refresh();
-      $("compose").elements.message.focus();
+      if (focus) $("compose").elements.message.focus();
     }
   }
 
@@ -86,16 +95,16 @@
         kind: "bot",
         author: cfg.botName,
         avatar: cfg.botAvatar,
-        body: cfg.online ? cfg.greeting : cfg.offline,
+        body: offer?.prompt || (cfg.online ? cfg.greeting : cfg.offline),
       }),
     );
     select($("contact-toggle"), true);
     select($("contact").elements.question, true);
     $("quick").replaceChildren(
-      ...cfg.quick.map((label) => {
+      ...(offer ? [offer.button] : cfg.quick).map((label) => {
         const button = document.createElement("button");
         button.textContent = label;
-        button.onclick = () => void send(label);
+        button.onclick = () => void send(label, Boolean(offer));
         return button;
       }),
     );
@@ -104,6 +113,7 @@
   function showInvite() {
     if (
       !cfg ||
+      cfg.campaigns?.length ||
       conversation ||
       opened ||
       get("invited") ||
@@ -114,12 +124,76 @@
       return;
     clearTimeout(inviteTimer);
     inviteTimer = setTimeout(() => {
-      if (opened || conversation) return;
+      if (opened || conversation || cfg.campaigns?.length) return;
       put("invited", true);
       $("invite-action").textContent = cfg.invite;
       select($("invite"), true);
       size("invite");
     }, cfg.inviteDelay * 1000);
+  }
+
+  async function evaluateOffer() {
+    if (
+      !cfg?.campaigns?.length ||
+      !receivedSignals ||
+      !meta.path ||
+      conversation ||
+      opened ||
+      busy ||
+      offered ||
+      get("invited") ||
+      signals.formActive ||
+      document.hidden ||
+      evaluating ||
+      Date.now() < retryOfferAfter
+    )
+      return;
+    const snapshot = { ...signals, seconds: (Date.now() - since) / 1000 };
+    const rule = matchingCampaign(cfg.campaigns, {
+      ...snapshot,
+      path: meta.path,
+      source: meta.source,
+      utm: meta.campaign,
+      online: cfg.online,
+    });
+    if (!rule) return;
+    evaluating = true;
+    try {
+      const response = await (
+        await call("/offer", "POST", {
+          visit: visitor,
+          meta,
+          rule: rule.id,
+          signals: snapshot,
+        })
+      ).json();
+      if (!response) {
+        retryOfferAfter = Date.now() + 30000;
+        return;
+      }
+      offered = response.id;
+      put("offer", offered);
+      if (
+        !response.visible ||
+        opened ||
+        conversation ||
+        signals.formActive ||
+        document.hidden
+      )
+        return;
+      offer = rule;
+      if (rule.display === "open") {
+        open(true, false);
+      } else {
+        $("invite-action").textContent = rule.prompt;
+        select($("invite"), true);
+        size("invite");
+      }
+    } catch {
+      retryOfferAfter = Date.now() + 30000;
+    } finally {
+      evaluating = false;
+    }
   }
 
   async function saveFile(file) {
@@ -257,7 +331,7 @@
 
   let messageDraft, key;
   let pendingConversation = get("pending");
-  async function send(message) {
+  async function send(message, acceptOffer = false) {
     if (busy || !message.trim()) return;
     busy = true;
     $("error").textContent = "";
@@ -273,6 +347,9 @@
           text: message,
           meta,
           requestId: key,
+          visit: visitor,
+          offerId: offered,
+          acceptOffer,
           ...pendingConversation,
         });
         conversation = await response.json();
@@ -322,15 +399,31 @@
     if (event.data.type === "open") open(true);
     if (event.data.type === "close") open(false);
     if (event.data.type === "context") {
+      if (meta.path !== event.data.meta?.path) since = Date.now();
       meta = event.data.meta || {};
       showInvite();
+      void evaluateOffer();
       void call("/presence", "POST", { visitor, meta }).catch(() => {});
+    }
+    if (event.data.type === "signals") {
+      const { scroll, formActive, events } = event.data;
+      signals = {
+        scroll,
+        formActive,
+        events: Array.isArray(events) ? events : [],
+      };
+      receivedSignals = true;
+      void evaluateOffer();
     }
   });
 
   $("launcher").onclick = () => open(true);
-  $("dismiss").onclick = () => open(false);
-  $("invite-dismiss").onclick = () => open(false);
+  function dismiss() {
+    offer = null;
+    open(false);
+  }
+  $("dismiss").onclick = dismiss;
+  $("invite-dismiss").onclick = dismiss;
   $("invite-action").onclick = () => open(true);
   $("compose").onsubmit = (event) => {
     event.preventDefault();
@@ -365,6 +458,7 @@
   };
   void loadConfig();
   setInterval(refresh, 1800);
+  setInterval(evaluateOffer, 1000);
   setInterval(() => {
     if (cfg && meta.path)
       void call("/presence", "POST", { visitor, meta }).catch(() => {});

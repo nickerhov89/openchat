@@ -3,7 +3,15 @@ import { basePath } from "../base-path.js";
 import { fileURLToPath } from "node:url";
 import { basename, resolve } from "node:path";
 import { integrations } from "./integrations.js";
-import { followUp, knowledgeAnswer } from "./qualification.js";
+import { cleanIntake, followUp, knowledgeAnswer } from "./qualification.js";
+import {
+  campaignContext,
+  campaignFlow,
+  campaignTemplates,
+  cleanCampaigns,
+  controlVisit,
+} from "./campaigns.js";
+import { matchingCampaign } from "../public/campaign-rules.js";
 import {
   defaults,
   hash,
@@ -320,6 +328,7 @@ export function createApp({
       integrations: integration.capabilities,
       attachments: !publicDemo,
       settings: settings(db, req.workspace),
+      campaignTemplates,
       botAvatar: avatarUrl("bot", avatarVersion(req.workspace, "bot")),
       origins: req.agent.role === "admin" ? widgetOrigins : [],
     }),
@@ -330,6 +339,7 @@ export function createApp({
         req.body?.available ? 1 : 0,
         req.agent.id,
       );
+    if (req.body?.available) dispatchWaiting(req.workspace);
     res.json({ ok: true });
   });
   function admin(req, res, next) {
@@ -464,41 +474,10 @@ export function createApp({
         }))
         .filter((rule) => rule.keywords && rule.answer);
     }
-    if ("intake" in value) {
-      if (!Array.isArray(value.intake)) abort(400, "Ожидаются вопросы бота");
-      current.intake = value.intake.slice(0, 8).map((entry) => {
-        const question = text(entry?.question, 350);
-        const options = Array.isArray(entry?.options)
-          ? entry.options.slice(0, 6).map((item) => text(item, 100))
-          : [];
-        if (
-          !question ||
-          options.some((item) => !item) ||
-          new Set(options.map((item) => item.toLocaleLowerCase("ru"))).size !==
-            options.length
-        )
-          abort(400, "Заполните вопрос и уникальные варианты ответа");
-        return {
-          question,
-          options,
-          targets: options.map((_, index) => entry.targets?.[index] ?? ""),
-        };
-      });
-      current.intake.forEach(({ targets }, index) => {
-        if (
-          targets.some(
-            (target) =>
-              !["", "book", "handoff"].includes(target) &&
-              !(
-                Number.isInteger(target) &&
-                target > index &&
-                target < current.intake.length
-              ),
-          )
-        )
-          abort(400, "Выберите следующий вопрос или действие");
-      });
-    }
+    if ("intake" in value)
+      current.intake = cleanIntake(value.intake, (message) =>
+        abort(400, message),
+      );
     if ("knowledge" in value) {
       if (!Array.isArray(value.knowledge)) abort(400, "Ожидается база ответов");
       current.knowledge = value.knowledge.slice(0, 30).map((entry) => ({
@@ -533,12 +512,35 @@ export function createApp({
         }
       }
     }
+    if ("campaigns" in value)
+      current.campaigns = cleanCampaigns(value.campaigns, (message) =>
+        abort(400, message),
+      );
+    if ("replyTarget" in value) {
+      if (
+        !Number.isInteger(value.replyTarget) ||
+        value.replyTarget < 0 ||
+        value.replyTarget > 1440
+      )
+        abort(400, "Укажите срок ответа от 0 до 1440 минут");
+      current.replyTarget = value.replyTarget;
+    }
+    if ("maxOpenChats" in value) {
+      if (
+        !Number.isInteger(value.maxOpenChats) ||
+        value.maxOpenChats < 0 ||
+        value.maxOpenChats > 100
+      )
+        abort(400, "Укажите лимит от 0 до 100 активных чатов");
+      current.maxOpenChats = value.maxOpenChats;
+    }
     for (const key of ["bot", "autoLead", "autoAssign"])
       if (key in value) current[key] = value[key] === true;
     db.prepare("UPDATE workspaces SET settings=? WHERE id=?").run(
       JSON.stringify(current),
       req.workspace,
     );
+    if (current.autoAssign) dispatchWaiting(req.workspace);
     res.json(current);
   });
 
@@ -586,7 +588,9 @@ export function createApp({
       }));
 
   app.get("/api/team/inbox", (req, res) => {
-    const filter = ["all", "new", "mine", "closed"].includes(req.query.filter)
+    const filter = ["all", "new", "mine", "closed", "overdue"].includes(
+      req.query.filter,
+    )
       ? req.query.filter
       : "all";
     const q = text(req.query.q, 120);
@@ -595,7 +599,8 @@ export function createApp({
     if (filter === "mine") {
       where += " AND t.assignee=? AND t.status<>'closed'";
       filters.push(req.agent.id);
-    } else if (filter === "all") where += " AND t.status<>'closed'";
+    } else if (filter === "all" || filter === "overdue")
+      where += " AND t.status<>'closed'";
     else {
       where += " AND t.status=?";
       filters.push(filter);
@@ -605,14 +610,24 @@ export function createApp({
         " AND (instr(lower(t.name||' '||t.contact||' '||t.topic||' '||t.tag),lower(?))>0 OR EXISTS (SELECT 1 FROM messages x WHERE x.thread=t.id AND instr(lower(x.body),lower(?))>0))";
       filters.push(q, q);
     }
+    const target = settings(db, req.workspace).replyTarget;
+    const deadline = target ? Date.now() - target * 60000 : 0;
     const rows = db
       .prepare(
-        `SELECT t.id,t.name,t.topic,t.status,t.channel,t.assignee,t.tag,t.contact,t.updated,
+        `WITH queue AS (
+      SELECT t.id,t.name,t.topic,t.status,t.channel,t.assignee,t.tag,t.contact,t.updated,
       COALESCE((SELECT body FROM messages m WHERE m.thread=t.id AND m.kind<>'note' ORDER BY id DESC LIMIT 1),'') last,
-      (SELECT COUNT(*) FROM messages m WHERE m.thread=t.id AND m.kind='visitor' AND m.ts>t.read_at) unread
-      FROM threads t WHERE t.workspace=? ${where} ORDER BY t.updated DESC LIMIT 100`,
+      (SELECT COUNT(*) FROM messages m WHERE m.thread=t.id AND m.kind='visitor' AND m.ts>t.read_at) unread,
+      CASE WHEN t.status<>'closed' AND (t.handoff=1 OR t.assignee<>'' OR t.intake_step<0) THEN
+        (SELECT MIN(v.ts) FROM messages v WHERE v.thread=t.id AND v.kind='visitor'
+          AND v.id>COALESCE((SELECT MAX(o.id) FROM messages o WHERE o.thread=t.id AND o.kind='operator'),0))
+      END pending_since
+      FROM threads t WHERE t.workspace=? ${where})
+      SELECT *,COALESCE(pending_since<=?,0) overdue FROM queue
+      ${filter === "overdue" ? "WHERE pending_since<=? ORDER BY pending_since" : "ORDER BY updated DESC"}
+      LIMIT 100`,
       )
-      .all(...filters);
+      .all(...filters, deadline, ...(filter === "overdue" ? [deadline] : []));
     const counts = db
       .prepare(
         `SELECT COUNT(*) total,SUM(status='new') unseen,
@@ -657,18 +672,25 @@ export function createApp({
       next.assignee = patch.assignee;
       if (next.status === "new" && next.assignee) next.status = "open";
     }
-    db.prepare(
-      "UPDATE threads SET name=?,contact=?,topic=?,tag=?,status=?,assignee=?,handoff=? WHERE id=?",
-    ).run(
-      next.name,
-      next.contact,
-      next.topic,
-      next.tag,
-      next.status,
-      next.assignee,
-      next.assignee || next.status === "open" ? 1 : next.handoff,
-      next.id,
-    );
+    transaction(db, () => {
+      db.prepare(
+        "UPDATE threads SET name=?,contact=?,topic=?,tag=?,status=?,assignee=?,handoff=? WHERE id=?",
+      ).run(
+        next.name,
+        next.contact,
+        next.topic,
+        next.tag,
+        next.status,
+        next.assignee,
+        next.assignee || next.status === "open" ? 1 : next.handoff,
+        next.id,
+      );
+      if (next.status === "closed" && req.thread.status !== "closed")
+        integration.event(next, "conversation.closed", uid());
+      if (next.contact && !req.thread.contact)
+        integration.event(next, "conversation.contact", next.id);
+    });
+    if (next.status === "closed") dispatchWaiting(req.workspace);
     res.json({ thread: noTokens(info(req.workspace, next.id)) });
   });
 
@@ -799,10 +821,8 @@ export function createApp({
     res.type("image/jpeg").send(Buffer.from(row.image));
   });
 
-  app.get("/api/widget/config", (req, res) => {
-    const workspace = widgetWorkspace(req);
-    const cfg = settings(db, workspace);
-    const online =
+  function operatorsOnline(cfg) {
+    return (
       inSchedule(cfg) &&
       (demo ||
         Boolean(
@@ -811,7 +831,12 @@ export function createApp({
               "SELECT 1 FROM agents WHERE available=1 AND last_seen>? LIMIT 1",
             )
             .get(Date.now() - 90000),
-        ));
+        ))
+    );
+  }
+  app.get("/api/widget/config", (req, res) => {
+    const workspace = widgetWorkspace(req);
+    const cfg = settings(db, workspace);
     const {
       title,
       greeting,
@@ -831,11 +856,112 @@ export function createApp({
       invitePath,
       color,
       quick,
-      online,
+      online: operatorsOnline(cfg),
+      campaigns: cfg.bot
+        ? cfg.campaigns
+            .filter((rule) => rule.enabled)
+            .map(
+              ({ flow, template, control, name, ...publicRule }) => publicRule,
+            )
+        : [],
       botName: cfg.botName,
       botAvatar: avatarUrl("bot", avatarVersion(workspace, "bot")),
       origins: widgetOrigins,
       attachments: !publicDemo,
+    });
+  });
+  const campaignVisit = (workspace, visit) =>
+    db
+      .prepare("SELECT * FROM campaign_visits WHERE workspace=? AND visit=?")
+      .get(workspace, hash(visit));
+  app.post("/api/widget/offer", (req, res) => {
+    const workspace = widgetWorkspace(req);
+    rate("campaign:" + req.ip, 90);
+    const visit = text(req.body?.visit, 33);
+    if (!idPattern.test(visit)) abort(400, "Неизвестный визит");
+    const cfg = settings(db, workspace);
+    const rule =
+      cfg.bot &&
+      matchingCampaign(
+        cfg.campaigns,
+        campaignContext(
+          pageMeta(req.body?.meta),
+          req.body?.signals,
+          operatorsOnline(cfg),
+        ),
+      );
+    if (!rule || req.body?.rule !== rule.id) return res.json(null);
+    const result = transaction(db, () => {
+      const existing = campaignVisit(workspace, visit);
+      if (existing && (existing.rule !== rule.id || existing.thread))
+        return null;
+      if (existing) return existing;
+      const id = uid();
+      const control = Number(controlVisit(workspace, rule, visit));
+      db.prepare(
+        "INSERT INTO campaign_visits(id,workspace,visit,rule,label,control,created) VALUES (?,?,?,?,?,?,?)",
+      ).run(
+        id,
+        workspace,
+        hash(visit),
+        rule.id,
+        rule.name,
+        control,
+        Date.now(),
+      );
+      return { id, control };
+    });
+    res.json(result && { id: result.id, visible: !result.control });
+  });
+  app.get("/api/team/campaigns/report", (req, res) => {
+    const names = new Map(
+      settings(db, req.workspace).campaigns.map(({ id, name }) => [id, name]),
+    );
+    const rows = db
+      .prepare(
+        `SELECT v.rule,MAX(v.label) label,v.control,COUNT(*) eligible,COUNT(t.id) chats,
+      COUNT(CASE WHEN t.contact<>'' THEN 1 END) contacts,
+      COUNT(CASE WHEN t.outcome IN ('qualified','meeting','won') THEN 1 END) qualified,
+      COUNT(CASE WHEN t.outcome IN ('meeting','won') THEN 1 END) meetings,
+      COUNT(CASE WHEN t.outcome='won' THEN 1 END) won
+      FROM campaign_visits v LEFT JOIN threads t ON t.id=v.thread
+      WHERE v.workspace=? AND v.created>=? GROUP BY v.rule,v.control ORDER BY label,v.control`,
+      )
+      .all(req.workspace, Date.now() - 30 * day);
+    res.json(
+      rows.map((row) => ({ ...row, label: names.get(row.rule) || row.label })),
+    );
+  });
+  app.post("/api/team/campaigns/preview", admin, (req, res) => {
+    const [rule] = cleanCampaigns([req.body?.rule], (message) =>
+      abort(400, message),
+    );
+    const cfg = settings(db, req.workspace);
+    const ctx = campaignContext(
+      pageMeta(req.body?.meta),
+      req.body?.signals,
+      req.body?.online === true,
+    );
+    const matches = Boolean(
+      matchingCampaign([{ ...rule, enabled: true }], ctx),
+    );
+    const flow = campaignFlow(rule, cfg.intake, cfg.bookingUrl);
+    const current = req.body?.step;
+    const next =
+      Number.isInteger(current) && current >= 0 && current < flow.length
+        ? followUp(
+            flow,
+            current,
+            text(req.body?.answer, 350).toLocaleLowerCase("ru"),
+          )
+        : flow.length
+          ? 0
+          : "handoff";
+    res.json({
+      matches,
+      next,
+      question: flow[next],
+      canBook: Boolean(cfg.bookingUrl),
     });
   });
   app.post("/api/widget/presence", (req, res) => {
@@ -851,7 +977,7 @@ export function createApp({
     }
     res.json({ ok: true });
   });
-  function bot(thread, content, messageId) {
+  function bot(thread, content, messageId, offer) {
     if (thread.assignee || thread.handoff) return;
     const cfg = settings(db, thread.workspace);
     if (!cfg.bot) return;
@@ -882,6 +1008,7 @@ export function createApp({
     }
     const knowledge = knowledgeAnswer(cfg.knowledge, input);
     const book =
+      thread.intake_step < 0 &&
       cfg.bookingUrl &&
       /^(записаться на встречу|забронировать встречу|выбрать время)$/.test(
         input,
@@ -948,14 +1075,15 @@ export function createApp({
       thread.channel === "web" &&
       (thread.path === cfg.qualificationPath ||
         thread.path.startsWith(cfg.qualificationPath.replace(/\/$/, "") + "/"));
-    if ((input === "подобрать решение" || triggered) && cfg.intake.length) {
+    const flow = offer
+      ? campaignFlow(offer, cfg.intake, cfg.bookingUrl)
+      : cfg.intake;
+    if ((offer || input === "подобрать решение" || triggered) && flow.length) {
       db.prepare(
         "UPDATE threads SET intake_step=0,qualifiers='[]',intake_flow=? WHERE id=?",
-      ).run(JSON.stringify(cfg.intake), thread.id);
+      ).run(JSON.stringify(flow), thread.id);
       answer(
-        knowledge
-          ? knowledge + "\n\n" + cfg.intake[0].question
-          : cfg.intake[0].question,
+        knowledge ? knowledge + "\n\n" + flow[0].question : flow[0].question,
       );
       return;
     }
@@ -997,24 +1125,49 @@ export function createApp({
       thread.assignee ||
       thread.status === "closed"
     )
-      return;
+      return false;
+    const capacity = cfg.maxOpenChats || Number.MAX_SAFE_INTEGER;
     const operator = demo
-      ? actor
+      ? db
+          .prepare(
+            "SELECT ? id WHERE (SELECT COUNT(*) FROM threads WHERE workspace=? AND assignee=? AND status<>'closed')<?",
+          )
+          .get(actor.id, thread.workspace, actor.id, capacity)
       : db
           .prepare(
             `SELECT a.id FROM agents a
       LEFT JOIN threads t ON t.workspace=? AND t.assignee=a.id AND t.status<>'closed'
       WHERE a.available=1 AND a.last_seen>? GROUP BY a.id
+      HAVING COUNT(t.id)<?
       ORDER BY COUNT(t.id), a.last_seen DESC, a.id LIMIT 1`,
           )
-          .get(thread.workspace, Date.now() - 90000);
-    if (operator)
-      db.prepare(
-        "UPDATE threads SET assignee=?,status='open',handoff=1 WHERE id=? AND assignee=''",
-      ).run(operator.id, thread.id);
+          .get(thread.workspace, Date.now() - 90000, capacity);
+    return Boolean(
+      operator &&
+      db
+        .prepare(
+          "UPDATE threads SET assignee=?,status='open',handoff=1 WHERE id=? AND assignee=''",
+        )
+        .run(operator.id, thread.id).changes,
+    );
+  }
+  function dispatchWaiting(workspace = "main") {
+    const cfg = settings(db, workspace);
+    if (!cfg.autoAssign || !operatorsOnline(cfg)) return;
+    const waiting = db
+      .prepare(
+        `SELECT t.id,t.workspace,t.assignee,t.status FROM threads t
+      WHERE t.workspace=? AND t.assignee='' AND t.status<>'closed' AND (t.handoff=1 OR ?=0)
+        AND EXISTS (SELECT 1 FROM messages m WHERE m.thread=t.id AND m.kind='visitor')
+      ORDER BY t.created,t.id LIMIT 100`,
+      )
+      .all(workspace, Number(cfg.bot));
+    for (const thread of waiting) {
+      if (!assignAvailable(thread, cfg)) break;
+    }
   }
 
-  function receive(thread, content, requestId) {
+  function receive(thread, content, requestId, offer) {
     const id = insertMessage(
       db,
       thread.id,
@@ -1025,7 +1178,7 @@ export function createApp({
     );
     if (!id) return null;
     integration.alert(thread.id, id, content);
-    bot(thread, content, id);
+    bot(thread, content, id, offer);
     const cfg = settings(db, thread.workspace);
     if (cfg.autoAssign) {
       const current = info(thread.workspace, thread.id);
@@ -1081,7 +1234,29 @@ export function createApp({
         now,
         now,
       );
-      receive(info(workspace, id), content, trace(req.body?.requestId));
+      let offer;
+      const visit = text(req.body?.visit, 33);
+      if (idPattern.test(visit)) {
+        const exposure = campaignVisit(workspace, visit);
+        if (
+          exposure &&
+          !exposure.thread &&
+          now - exposure.created < day &&
+          exposure.id === req.body?.offerId
+        ) {
+          db.prepare("UPDATE campaign_visits SET thread=? WHERE id=?").run(
+            id,
+            exposure.id,
+          );
+          if (!exposure.control && req.body?.acceptOffer === true)
+            offer = settings(db, workspace).campaigns.find(
+              (rule) => rule.id === exposure.rule && rule.enabled,
+            );
+        }
+      }
+      const thread = info(workspace, id);
+      receive(thread, content, trace(req.body?.requestId), offer);
+      integration.event(thread, "conversation.started", id);
     });
     void integration.tick();
     res.status(201).json({ id, token });
@@ -1142,6 +1317,8 @@ export function createApp({
       );
       const cfg = settings(db, req.workspace);
       const updated = info(req.workspace, req.thread.id);
+      if (!req.thread.contact)
+        integration.event(updated, "conversation.contact", updated.id);
       if (cfg.autoLead && (demo || integration.capabilities.crm))
         integration.lead(updated);
       if (updated.intake_step < 0) assignAvailable(updated, cfg);
@@ -1279,6 +1456,7 @@ export function createApp({
           Date.now(),
         );
         thread = info("main", id);
+        integration.event(thread, "conversation.started", id);
       }
       if (channel === "telegram" && /^\/start(?:\s|$)/.test(content)) {
         const { greeting, botName } = settings(db, "main");
@@ -1341,10 +1519,13 @@ export function createApp({
     const now = Date.now();
     db.prepare("DELETE FROM sessions WHERE expires<=?").run(now);
     db.prepare("DELETE FROM online WHERE ts<?").run(now - 5 * 60000);
+    db.prepare("DELETE FROM campaign_visits WHERE created<?").run(
+      now - 45 * day,
+    );
     if (demo)
       db.prepare("DELETE FROM workspaces WHERE created<?").run(
         now - demoLifetime,
       );
   }
-  return { app, db, integration, prune };
+  return { app, db, integration, prune, dispatchWaiting };
 }
