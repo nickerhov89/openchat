@@ -1,0 +1,16 @@
+services:
+  openchat:
+    build: .
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3108
+      OPENCHAT_DB: /app/data/openchat.db
+    ports:
+      - "127.0.0.1:3108:3108"
+    volumes:
+      - openchat_data:/app/data
+    init: true
+    restart: unless-stopped
+volumes:
+  openchat_data:

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>OpenChat</title>
+    <link rel="stylesheet" href="/widget.css" />
+    <script defer src="/widget.js"></script>
+  </head>
+  <body>
+    <aside id="invite" hidden>
+      <button id="invite-dismiss" aria-label="Скрыть приглашение">×</button
+      ><button id="invite-action"></button>
+    </aside>
+    <button id="launcher" aria-label="Открыть чат">
+      <span class="bubble"><i></i><i></i><i></i></span>
+    </button>
+    <section id="panel" aria-label="Чат с командой" hidden>
+      <header>
+        <div>
+          <strong id="title">Чат с командой</strong
+          ><small id="availability"></small>
+        </div>
+        <button id="dismiss" aria-label="Свернуть чат">×</button>
+      </header>
+      <div id="history" role="log" aria-label="Переписка"></div>
+      <div id="quick"></div>
+      <form id="contact" hidden>
+        <strong>Куда вам ответить?</strong>
+        <input
+          name="question"
+          aria-label="Ваш вопрос"
+          placeholder="Ваш вопрос (необязательно)"
+          maxlength="500"
+        />
+        <input
+          name="name"
+          aria-label="Ваше имя"
+          placeholder="Имя"
+          maxlength="100"
+        />
+        <input
+          name="contact"
+          aria-label="Email, телефон или Telegram"
+          placeholder="Email, телефон или @telegram"
+          maxlength="140"
+          required
+        />
+        <button>Сохранить контакт</button>
+      </form>
+      <div id="rating" hidden></div>
+      <p id="error" role="status"></p>
+      <form id="compose">
+        <label class="attachment" id="attach" hidden title="Прикрепить файл"
+          >＋<input type="file" aria-label="Прикрепить файл" /></label
+        ><textarea
+          aria-label="Сообщение"
+          name="message"
+          placeholder="Напишите сообщение…"
+          rows="1"
+          required
+          maxlength="4000"
+        ></textarea
+        ><button aria-label="Отправить сообщение">↑</button>
+      </form>
+      <footer>
+        <button id="contact-toggle" hidden>Оставить контакт</button
+        ><span>OpenChat</span>
+      </footer>
+    </section>
+  </body>
+</html>

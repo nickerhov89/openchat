@@ -1,0 +1,134 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: #f7f5ff;
+  color: #25223c;
+  font:
+    16px system-ui,
+    sans-serif;
+}
+header {
+  max-width: 1160px;
+  margin: auto;
+  padding: 28px 28px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+header a {
+  color: inherit;
+  text-decoration: none;
+  font-weight: 750;
+  font-size: 23px;
+  letter-spacing: -0.8px;
+}
+.operator {
+  font-size: 13px;
+  letter-spacing: 0;
+  background: #fff;
+  border: 1px solid #e9e4fc;
+  border-radius: 10px;
+  padding: 10px 13px;
+}
+main {
+  max-width: 1160px;
+  margin: 0 auto;
+  padding: 82px 28px;
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 42px;
+  align-items: center;
+}
+.eyebrow {
+  font-size: 13px;
+  font-weight: 700;
+  color: #5544c9;
+}
+h1 {
+  font-size: clamp(42px, 5.6vw, 74px);
+  line-height: 1.03;
+  letter-spacing: -0.061em;
+  margin: 15px 0 18px;
+}
+p {
+  max-width: 470px;
+  line-height: 1.6;
+  color: #6e6489;
+}
+section button {
+  color: #fff;
+  background: #5544d8;
+  border: none;
+  padding: 12px 19px;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: 15px;
+  cursor: pointer;
+}
+.caption {
+  font-size: 12px;
+}
+aside {
+  background: white;
+  border: 1px solid #e9e4fb;
+  border-radius: 19px;
+  min-height: 270px;
+  box-shadow: 0 20px 45px #40256e16;
+}
+.browser {
+  height: 38px;
+  border-bottom: 1px solid #eeeaf9;
+  padding: 14px;
+  display: flex;
+  gap: 5px;
+}
+.browser i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  background: #e5dff4;
+  border-radius: 50%;
+}
+.card {
+  margin: 25px;
+  background: #f7f4ff;
+  border-radius: 14px;
+  padding: 17px;
+  color: #4c3ba1;
+}
+.card span {
+  font-size: 12px;
+  font-weight: 700;
+}
+.card p {
+  margin: 8px 0;
+  color: #3a315f;
+}
+.card div {
+  display: inline-block;
+  border: 1px solid #dfd8f5;
+  padding: 6px 9px;
+  margin: 4px 5px 0 0;
+  border-radius: 8px;
+  font-size: 11px;
+  background: #fff;
+}
+@media (max-width: 720px) {
+  header {
+    padding: 18px;
+  }
+  main {
+    grid-template-columns: 1fr;
+    padding: 36px 18px 120px;
+    gap: 25px;
+  }
+  aside {
+    min-height: 220px;
+  }
+  .card {
+    margin: 16px;
+  }
+}
