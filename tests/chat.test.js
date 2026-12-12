@@ -393,6 +393,150 @@ test("qualification asks configured questions and hands the transcript to the op
   );
 });
 
+test("knowledge keeps the current question, branches skip steps and booking is offered on the selected branch", async (t) => {
+  const { client, login } = await harness(t);
+  const team = { cookie: (await login()).cookie };
+  const bookingUrl = "https://calendar.example.test/demo";
+  const update = {
+    qualificationPath: "/pricing",
+    bookingUrl,
+    botName: "Помощник",
+    intake: [
+      {
+        question: "Какая цель?",
+        options: ["Встреча", "Вопрос"],
+        targets: [2, "handoff"],
+      },
+      { question: "Пропускаемый вопрос", options: [] },
+      { question: "Когда?", options: ["Скоро"], targets: ["book"] },
+    ],
+    knowledge: [
+      { question: "Где хранятся переписки?", answer: "На вашем сервере." },
+    ],
+  };
+  assert.equal(
+    (await client("PUT", "/api/team/settings", update, team)).status,
+    200,
+  );
+  assert.equal(
+    (
+      await client(
+        "PUT",
+        "/api/team/settings",
+        { ...update, bookingUrl: "javascript:alert(1)" },
+        team,
+      )
+    ).status,
+    400,
+  );
+  const opened = await client("POST", "/api/widget/threads", {
+    text: "Добрый день",
+    meta: { path: "/pricing/teams" },
+  });
+  const ref = "/api/widget/threads/" + opened.payload.id;
+  const visitor = { authorization: "Bearer " + opened.payload.token };
+  const snapshot = async () =>
+    (await client("GET", ref, null, visitor)).payload;
+  assert.deepEqual((await snapshot()).options, ["Встреча", "Вопрос"]);
+  await client(
+    "POST",
+    ref + "/messages",
+    { text: "А где хранятся переписки?", requestId: "knowledge-01" },
+    visitor,
+  );
+  assert.match(
+    (await snapshot()).messages.at(-1).body,
+    /На вашем сервере\.\s+Какая цель/,
+  );
+  await client(
+    "POST",
+    ref + "/messages",
+    { text: "Встреча", requestId: "branch-001" },
+    visitor,
+  );
+  assert.deepEqual((await snapshot()).options, ["Скоро"]);
+  await client(
+    "POST",
+    ref + "/messages",
+    { text: "Скоро", requestId: "booking-01" },
+    visitor,
+  );
+  const result = await snapshot();
+  assert.equal(result.handoff, true);
+  assert.equal(result.messages.at(-1).author, "Помощник");
+  assert.equal(result.messages.at(-1).bookingUrl, bookingUrl);
+  const thread = (
+    await client("GET", "/api/team/threads/" + opened.payload.id, null, team)
+  ).payload.thread;
+  assert.deepEqual(
+    thread.qualifiers.map(({ answer }) => answer),
+    ["Встреча", "Скоро"],
+  );
+});
+
+test("the widget shows team avatars and public demo avatars stay scoped to the session", async (t) => {
+  const { client, login } = await harness(t, {
+    demo: true,
+    env: { OPENCHAT_PUBLIC_DEMO: "1" },
+  });
+  const team = { cookie: (await login()).cookie };
+  const anotherTeam = { cookie: (await login()).cookie };
+  const image = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+  for (const owner of ["bot", "demo"]) {
+    const uploaded = await client(
+      "PUT",
+      "/api/team/avatars/" + owner,
+      { image: image.toString("base64") },
+      team,
+    );
+    assert.equal(uploaded.status, 200);
+    const local = await client("GET", uploaded.payload.avatar, null, team);
+    assert.deepEqual(local.payload, image);
+    assert.match(local.headers.get("content-type"), /^image\/jpeg/);
+    assert.equal(
+      (await client("GET", uploaded.payload.avatar, null, anotherTeam)).status,
+      404,
+    );
+  }
+  const config = await client("GET", "/api/widget/config", null, team);
+  assert.match(config.payload.botAvatar, /\/avatars\/bot\?v=/);
+  const open = await client(
+    "POST",
+    "/api/widget/threads",
+    { text: "Где хранятся переписки?" },
+    team,
+  );
+  const ref = "/api/team/threads/" + open.payload.id;
+  await client(
+    "POST",
+    ref + "/messages",
+    { text: "Добрый день", requestId: "avatar-agent" },
+    team,
+  );
+  const messages = (
+    await client("GET", ref.replace("/team/", "/widget/"), null, {
+      ...team,
+      authorization: "Bearer " + open.payload.token,
+    })
+  ).payload.messages;
+  assert.match(
+    messages.find((message) => message.kind === "bot").avatar,
+    /\/avatars\/bot\?v=/,
+  );
+  assert.match(
+    messages.find((message) => message.kind === "operator").avatar,
+    /\/avatars\/demo\?v=/,
+  );
+  assert.equal(
+    (await client("PUT", "/api/team/avatars/demo", { image: "" }, team)).status,
+    200,
+  );
+  assert.equal(
+    (await client("GET", "/api/widget/avatars/demo", null, team)).status,
+    404,
+  );
+});
+
 test("VK Callback confirms the configured group, verifies secret and sends messages with a stable random ID", async (t) => {
   const calls = [];
   const { client, login, integration } = await harness(t, {

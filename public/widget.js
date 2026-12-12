@@ -81,10 +81,14 @@
   function restoreWelcome() {
     if (!cfg || conversation) return;
     $("history").replaceChildren();
-    const message = document.createElement("p");
-    message.className = "message bot";
-    message.textContent = cfg.online ? cfg.greeting : cfg.offline;
-    $("history").append(message);
+    $("history").append(
+      renderMessage({
+        kind: "bot",
+        author: cfg.botName,
+        avatar: cfg.botAvatar,
+        body: cfg.online ? cfg.greeting : cfg.offline,
+      }),
+    );
     select($("contact-toggle"), true);
     select($("contact").elements.question, true);
     $("quick").replaceChildren(
@@ -144,6 +148,45 @@
     }
   }
 
+  function renderMessage(message) {
+    const el = document.createElement("article");
+    el.className = "message " + message.kind;
+    if (message.kind !== "visitor") {
+      const name = document.createElement("small");
+      name.className = "message-person";
+      const initials = document.createElement("span");
+      initials.className = "person-avatar";
+      initials.textContent = (message.author || "Бот")
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((part) => part[0])
+        .join("")
+        .toUpperCase();
+      if (message.avatar) {
+        const image = document.createElement("img");
+        image.alt = "";
+        image.onload = () => initials.replaceChildren(image);
+        image.src = message.avatar;
+      }
+      name.append(initials, message.author || "Бот");
+      el.append(name);
+    }
+    const body = document.createElement(message.file_id ? "button" : "span");
+    body.textContent = message.body;
+    if (message.file_id) body.onclick = () => void download(message);
+    el.append(body);
+    if (message.bookingUrl) {
+      const link = document.createElement("a");
+      link.className = "booking-link";
+      link.href = message.bookingUrl;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Выбрать время";
+      el.append(link);
+    }
+    return el;
+  }
+
   function render(data) {
     const signature = JSON.stringify(data);
     if (signature === rendered) return;
@@ -152,24 +195,7 @@
       history.scrollHeight - history.scrollTop - history.clientHeight < 80;
     const hadMessages = Boolean(rendered);
     rendered = signature;
-    history.replaceChildren(
-      ...data.messages.map((message) => {
-        const el = document.createElement("article");
-        el.className = "message " + message.kind;
-        if (message.kind !== "visitor") {
-          const name = document.createElement("small");
-          name.textContent = message.author;
-          el.append(name);
-        }
-        const body = document.createElement(
-          message.file_id ? "button" : "span",
-        );
-        body.textContent = message.body;
-        if (message.file_id) body.onclick = () => void download(message);
-        el.append(body);
-        return el;
-      }),
-    );
+    history.replaceChildren(...data.messages.map(renderMessage));
     if (atBottom || !hadMessages) history.scrollTop = history.scrollHeight;
     $("quick").replaceChildren(
       ...(data.options || []).map((label) => {

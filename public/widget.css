@@ -167,6 +167,39 @@ header button {
   color: #625a83;
   margin-bottom: 4px;
 }
+.message .message-person {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.3rem;
+}
+.person-avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  overflow: hidden;
+  color: #4436ab;
+  background: #e8e5ff;
+  font-size: 10px;
+  font-weight: 700;
+}
+.person-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.booking-link {
+  display: table;
+  margin-top: 0.5rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 0.4rem;
+  color: #4436ab;
+  background: #e8e5ff;
+  font-weight: 600;
+}
 .message.visitor {
   background: var(--accent);
   color: #fff;

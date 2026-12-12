@@ -135,10 +135,15 @@ function usePoll(path, delay = 2500, version = 0) {
   return state.path === path ? state : { data: null, error: "" };
 }
 
-function Avatar({ name, size = "normal" }) {
+function Avatar({ name, src, size = "normal" }) {
+  const [failed, setFailed] = useState("");
   return (
     <span className={"avatar avatar-" + shade(name) + " avatar-" + size}>
-      {initials(name)}
+      {src && failed !== src ? (
+        <img src={src} alt="" onError={() => setFailed(src)} />
+      ) : (
+        initials(name)
+      )}
     </span>
   );
 }
@@ -425,7 +430,7 @@ function Workspace({ session, logout }) {
             </a>
           )}
           <div className="operator">
-            <Avatar name={me.user.name} />
+            <Avatar name={me.user.name} src={me.user.avatar} />
             <div>
               <b>{me.user.name}</b>
               <button
@@ -835,9 +840,13 @@ function Conversation({
           <div key={entry.id} className={"message-row " + entry.kind}>
             {entry.kind !== "operator" &&
               (entry.kind === "bot" ? (
-                <span className="message-bot">
-                  <Bot size={17} />
-                </span>
+                entry.avatar ? (
+                  <Avatar name={entry.author} src={entry.avatar} size="tiny" />
+                ) : (
+                  <span className="message-bot">
+                    <Bot size={17} />
+                  </span>
+                )
               ) : entry.kind === "visitor" ? (
                 <Avatar name={entry.author} size="tiny" />
               ) : null)}
@@ -864,6 +873,9 @@ function Conversation({
                 {entry.kind === "operator" && <CheckCheck size={12} />}
               </time>
             </div>
+            {entry.kind === "operator" && (
+              <Avatar name={entry.author} src={entry.avatar} size="tiny" />
+            )}
           </div>
         ))}
       </div>
@@ -1249,10 +1261,225 @@ function Metrics({ data }) {
   );
 }
 
+function AvatarEditor({ owner, name, avatar, action }) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function save(file) {
+    setError("");
+    setBusy(true);
+    try {
+      let image = "";
+      if (file) {
+        if (
+          !["image/jpeg", "image/png", "image/webp"].includes(file.type) ||
+          file.size > 8 * 1024 * 1024
+        )
+          throw Error("Выберите JPEG, PNG или WebP до 8 МБ");
+        const bitmap = await createImageBitmap(file);
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 128;
+          const context = canvas.getContext("2d");
+          const side = Math.min(bitmap.width, bitmap.height);
+          context.fillStyle = "#ffffff";
+          context.fillRect(0, 0, 128, 128);
+          context.drawImage(
+            bitmap,
+            (bitmap.width - side) / 2,
+            (bitmap.height - side) / 2,
+            side,
+            side,
+            0,
+            0,
+            128,
+            128,
+          );
+          image = canvas.toDataURL("image/jpeg", 0.78).split(",")[1];
+        } finally {
+          bitmap.close();
+        }
+      }
+      await action(
+        "/team/avatars/" + owner,
+        "PUT",
+        { image },
+        "Аватар обновлён",
+      );
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="avatar-editor">
+      <Avatar name={name} src={avatar} />
+      <label>
+        Фото для {name}
+        <input
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          disabled={busy}
+          onChange={(event) => {
+            const file = event.target.files[0];
+            event.target.value = "";
+            if (file) void save(file);
+          }}
+        />
+      </label>
+      {avatar && (
+        <button
+          className="subtle"
+          type="button"
+          disabled={busy}
+          onClick={() => void save(null)}
+        >
+          Убрать фото
+        </button>
+      )}
+      {error && <small role="alert">{error}</small>}
+    </div>
+  );
+}
+
+function QualificationEditor({ steps, onChange }) {
+  function edit(index, changes) {
+    onChange(
+      steps.map((step, i) => (i === index ? { ...step, ...changes } : step)),
+    );
+  }
+  function remove(index) {
+    onChange(
+      steps
+        .filter((_, i) => i !== index)
+        .map((step) => ({
+          ...step,
+          targets: step.targets.map((target) =>
+            target === index
+              ? ""
+              : Number.isInteger(target) && target > index
+                ? target - 1
+                : target,
+          ),
+        })),
+    );
+  }
+  return (
+    <section className="qualification-editor">
+      <h3>Сценарий подбора решения</h3>
+      {steps.map((step, index) => (
+        <div className="flow-step" key={index}>
+          <label>
+            Вопрос {index + 1}
+            <input
+              required
+              maxLength={350}
+              value={step.question}
+              onChange={(event) =>
+                edit(index, { question: event.target.value })
+              }
+            />
+          </label>
+          {step.options.map((option, choice) => (
+            <div className="flow-choice" key={choice}>
+              <input
+                required
+                maxLength={100}
+                aria-label="Вариант ответа"
+                value={option}
+                onChange={(event) =>
+                  edit(index, {
+                    options: step.options.map((item, i) =>
+                      i === choice ? event.target.value : item,
+                    ),
+                  })
+                }
+              />
+              <select
+                aria-label="Переход после ответа"
+                value={step.targets[choice] ?? ""}
+                onChange={(event) => {
+                  const target = event.target.value;
+                  const targets = step.options.map((_, i) =>
+                    i === choice
+                      ? /^\d+$/.test(target)
+                        ? Number(target)
+                        : target
+                      : (step.targets[i] ?? ""),
+                  );
+                  edit(index, { targets });
+                }}
+              >
+                <option value="">Дальше по порядку</option>
+                {steps.map(
+                  (_, i) =>
+                    i > index && (
+                      <option key={i} value={i}>
+                        К вопросу {i + 1}
+                      </option>
+                    ),
+                )}
+                <option value="handoff">Передать менеджеру</option>
+                <option value="book">Предложить запись</option>
+              </select>
+              <button
+                type="button"
+                className="subtle"
+                aria-label="Удалить вариант"
+                onClick={() =>
+                  edit(index, {
+                    options: step.options.filter((_, i) => i !== choice),
+                    targets: step.options
+                      .map((_, i) => step.targets[i] ?? "")
+                      .filter((_, i) => i !== choice),
+                  })
+                }
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <div className="flow-actions">
+            <button
+              type="button"
+              className="subtle"
+              disabled={step.options.length >= 6}
+              onClick={() => edit(index, { options: [...step.options, ""] })}
+            >
+              Добавить вариант
+            </button>
+            <button
+              type="button"
+              className="subtle"
+              onClick={() => remove(index)}
+            >
+              Удалить вопрос
+            </button>
+          </div>
+        </div>
+      ))}
+      <button
+        type="button"
+        className="subtle"
+        disabled={steps.length >= 8}
+        onClick={() =>
+          onChange([...steps, { question: "", options: [], targets: [] }])
+        }
+      >
+        Добавить вопрос
+      </button>
+    </section>
+  );
+}
+
 function Settings({ me, action }) {
   const [tab, setTab] = useState("widget");
   const [copied, setCopied] = useState(false);
   const cfg = me.settings;
+  const [steps, setSteps] = useState(() =>
+    cfg.intake.map((entry) => ({ ...entry, targets: entry.targets || [] })),
+  );
+  const [knowledge, setKnowledge] = useState(cfg.knowledge);
   const editable = me.user.role === "admin";
   const widgetCode =
     '<script defer src="' +
@@ -1283,15 +1510,8 @@ function Settings({ me, action }) {
         })
         .filter(Boolean);
       form.replies = form.replies.split("\n").filter(Boolean);
-      form.intake = form.intake
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => {
-          const [question, ...options] = line
-            .split("|")
-            .map((part) => part.trim());
-          return { question, options };
-        });
+      form.intake = steps;
+      form.knowledge = knowledge;
     }
     await action("/team/settings", "PUT", form, "Настройки сохранены").catch(
       () => {},
@@ -1478,19 +1698,96 @@ function Settings({ me, action }) {
                 </small>
               </label>
               <label>
-                Вопросы подбора решения
-                <textarea
-                  name="intake"
-                  rows={5}
-                  defaultValue={cfg.intake
-                    .map((r) => [r.question, ...r.options].join(" | "))
-                    .join("\n")}
+                Имя бота
+                <input
+                  name="botName"
+                  required
+                  maxLength={55}
+                  defaultValue={cfg.botName}
+                />
+              </label>
+              <label>
+                Страница запуска подбора
+                <input
+                  name="qualificationPath"
+                  placeholder="/pricing"
+                  defaultValue={cfg.qualificationPath}
                 />
                 <small>
-                  Один вопрос на строку. Варианты ответов после символа |.
-                  Запускается кнопкой «Подобрать решение».
+                  Сценарий запустится после первого сообщения на этой странице.
+                  Везде доступна кнопка «Подобрать решение».
                 </small>
               </label>
+              <label>
+                Ссылка на календарь для записи
+                <input
+                  name="bookingUrl"
+                  type="url"
+                  placeholder="https://..."
+                  defaultValue={cfg.bookingUrl}
+                />
+              </label>
+              <QualificationEditor steps={steps} onChange={setSteps} />
+              <section className="qualification-editor">
+                <h3>База знаний</h3>
+                {knowledge.map((entry, index) => (
+                  <div className="flow-step" key={index}>
+                    <label>
+                      Что может спросить клиент
+                      <input
+                        required
+                        maxLength={250}
+                        value={entry.question}
+                        onChange={(event) =>
+                          setKnowledge(
+                            knowledge.map((item, i) =>
+                              i === index
+                                ? { ...item, question: event.target.value }
+                                : item,
+                            ),
+                          )
+                        }
+                      />
+                    </label>
+                    <label>
+                      Ответ
+                      <textarea
+                        required
+                        maxLength={800}
+                        value={entry.answer}
+                        onChange={(event) =>
+                          setKnowledge(
+                            knowledge.map((item, i) =>
+                              i === index
+                                ? { ...item, answer: event.target.value }
+                                : item,
+                            ),
+                          )
+                        }
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="subtle"
+                      onClick={() =>
+                        setKnowledge(knowledge.filter((_, i) => i !== index))
+                      }
+                    >
+                      Удалить ответ
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="subtle"
+                  disabled={knowledge.length >= 30}
+                  onClick={() =>
+                    setKnowledge([...knowledge, { question: "", answer: "" }])
+                  }
+                >
+                  Добавить ответ
+                </button>
+              </section>
               <label>
                 Быстрые ответы для команды
                 <textarea
@@ -1502,6 +1799,14 @@ function Settings({ me, action }) {
               <button className="primary">Сохранить</button>
             </fieldset>
           </form>
+          {editable && (
+            <AvatarEditor
+              owner="bot"
+              name={cfg.botName}
+              avatar={me.botAvatar}
+              action={action}
+            />
+          )}
         </div>
       )}
       {tab === "team" && (
@@ -1510,7 +1815,7 @@ function Settings({ me, action }) {
             <h2>Операторы</h2>
             {me.members.map((member) => (
               <div key={member.id} className="member">
-                <Avatar name={member.name} />
+                <Avatar name={member.name} src={member.avatar} />
                 <div>
                   <b>{member.name}</b>
                   <small>
@@ -1535,6 +1840,17 @@ function Settings({ me, action }) {
                 )}
               </div>
             ))}
+            {me.members
+              .filter((member) => editable || member.id === me.user.id)
+              .map((member) => (
+                <AvatarEditor
+                  key={member.id}
+                  owner={member.id}
+                  name={member.name}
+                  avatar={member.avatar}
+                  action={action}
+                />
+              ))}
           </div>
           {!me.demo && editable && (
             <div className="config-card">

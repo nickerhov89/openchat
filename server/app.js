@@ -3,6 +3,7 @@ import { basePath } from "../base-path.js";
 import { fileURLToPath } from "node:url";
 import { basename, resolve } from "node:path";
 import { integrations } from "./integrations.js";
+import { followUp, knowledgeAnswer } from "./qualification.js";
 import {
   defaults,
   hash,
@@ -188,7 +189,13 @@ export function createApp({
       abort(403, "Недопустимый источник");
     next();
   });
-  app.use("/api", express.json({ limit: "32kb" }));
+  const settingsJson = express.json({ limit: "96kb" });
+  const apiJson = express.json({ limit: "32kb" });
+  app.use("/api", (req, res, next) =>
+    (req.method === "PUT" && req.path === "/team/settings"
+      ? settingsJson
+      : apiJson)(req, res, next),
+  );
 
   const cookieOptions = {
     httpOnly: true,
@@ -275,24 +282,45 @@ export function createApp({
     db.prepare("DELETE FROM sessions WHERE token=?").run(session(req).token);
     res.clearCookie("oc_session", cookieOptions).json({ ok: true });
   });
-  const members = () =>
-    demo
+  function avatarUrl(owner, version) {
+    return version
+      ? prefix + "api/widget/avatars/" + owner + "?v=" + version
+      : "";
+  }
+  function avatarVersion(workspace, owner) {
+    return db
+      .prepare("SELECT version FROM avatars WHERE workspace=? AND owner=?")
+      .get(workspace, owner)?.version;
+  }
+  const members = (workspace) =>
+    (demo
       ? [actor, { id: "demo-2", name: "Анна", role: "operator", available: 1 }]
       : db
           .prepare("SELECT id,name,role,available FROM agents ORDER BY name")
-          .all();
+          .all()
+    ).map((member) => ({
+      ...member,
+      avatar: avatarUrl(member.id, avatarVersion(workspace, member.id)),
+    }));
 
   app.get("/api/session", (req, res) =>
     res.json({ demo, authenticated: Boolean(session(req)) }),
   );
   app.get("/api/team/me", (req, res) =>
     res.json({
-      user: req.agent,
+      user: {
+        ...req.agent,
+        avatar: avatarUrl(
+          req.agent.id,
+          avatarVersion(req.workspace, req.agent.id),
+        ),
+      },
       demo,
-      members: members(),
+      members: members(req.workspace),
       integrations: integration.capabilities,
       attachments: !publicDemo,
       settings: settings(db, req.workspace),
+      botAvatar: avatarUrl("bot", avatarVersion(req.workspace, "bot")),
       origins: req.agent.role === "admin" ? widgetOrigins : [],
     }),
   );
@@ -308,6 +336,44 @@ export function createApp({
     if (req.agent.role !== "admin") abort(403, "Нужны права администратора");
     next();
   }
+  app.put("/api/team/avatars/:owner", (req, res) => {
+    const owner = req.params.owner;
+    if (owner !== req.agent.id && req.agent.role !== "admin")
+      abort(403, "Нужны права администратора");
+    if (
+      owner !== "bot" &&
+      !members(req.workspace).some(({ id }) => id === owner)
+    )
+      abort(404, "Оператор не найден");
+    rate("avatar:" + req.workspace + ":" + req.agent.id, 15);
+    const value = req.body?.image;
+    if (value === "") {
+      db.prepare("DELETE FROM avatars WHERE workspace=? AND owner=?").run(
+        req.workspace,
+        owner,
+      );
+      return res.json({ avatar: "" });
+    }
+    if (
+      typeof value !== "string" ||
+      value.length > 24000 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(value)
+    )
+      abort(400, "Нужно изображение JPEG до 18 КБ");
+    const bytes = Buffer.from(value, "base64");
+    if (
+      bytes.length < 4 ||
+      bytes.readUInt16BE(0) !== 0xffd8 ||
+      bytes.readUInt16BE(bytes.length - 2) !== 0xffd9
+    )
+      abort(400, "Неверный формат JPEG");
+    const version = uid();
+    db.prepare(
+      `INSERT INTO avatars VALUES (?,?,?,?) ON CONFLICT(workspace,owner)
+      DO UPDATE SET image=excluded.image,version=excluded.version`,
+    ).run(req.workspace, owner, bytes, version);
+    res.json({ avatar: avatarUrl(owner, version) });
+  });
 
   app.post("/api/team/agents", admin, (req, res) => {
     if (demo)
@@ -342,6 +408,10 @@ export function createApp({
       db.prepare(
         "UPDATE threads SET assignee='' WHERE workspace=? AND assignee=?",
       ).run(req.workspace, req.params.id);
+      db.prepare("DELETE FROM avatars WHERE workspace=? AND owner=?").run(
+        req.workspace,
+        req.params.id,
+      );
     });
     res.json({ ok: true });
   });
@@ -396,16 +466,72 @@ export function createApp({
     }
     if ("intake" in value) {
       if (!Array.isArray(value.intake)) abort(400, "Ожидаются вопросы бота");
-      current.intake = value.intake.slice(0, 8).flatMap((entry) => {
+      current.intake = value.intake.slice(0, 8).map((entry) => {
         const question = text(entry?.question, 350);
         const options = Array.isArray(entry?.options)
-          ? entry.options
-              .slice(0, 6)
-              .map((item) => text(item, 100))
-              .filter(Boolean)
+          ? entry.options.slice(0, 6).map((item) => text(item, 100))
           : [];
-        return question ? [{ question, options }] : [];
+        if (
+          !question ||
+          options.some((item) => !item) ||
+          new Set(options.map((item) => item.toLocaleLowerCase("ru"))).size !==
+            options.length
+        )
+          abort(400, "Заполните вопрос и уникальные варианты ответа");
+        return {
+          question,
+          options,
+          targets: options.map((_, index) => entry.targets?.[index] ?? ""),
+        };
       });
+      current.intake.forEach(({ targets }, index) => {
+        if (
+          targets.some(
+            (target) =>
+              !["", "book", "handoff"].includes(target) &&
+              !(
+                Number.isInteger(target) &&
+                target > index &&
+                target < current.intake.length
+              ),
+          )
+        )
+          abort(400, "Выберите следующий вопрос или действие");
+      });
+    }
+    if ("knowledge" in value) {
+      if (!Array.isArray(value.knowledge)) abort(400, "Ожидается база ответов");
+      current.knowledge = value.knowledge.slice(0, 30).map((entry) => ({
+        question: needText(
+          entry?.question,
+          250,
+          "Заполните вопрос в базе знаний",
+        ),
+        answer: needText(entry?.answer, 800, "Заполните ответ в базе знаний"),
+      }));
+    }
+    if ("qualificationPath" in value) {
+      current.qualificationPath = text(value.qualificationPath, 250);
+      if (
+        current.qualificationPath &&
+        !/^\/(?!\/)[^?#\s]*$/.test(current.qualificationPath)
+      )
+        abort(400, "Укажите путь к странице, например /pricing");
+    }
+    if ("botName" in value)
+      current.botName = needText(value.botName, 55, "Укажите имя бота");
+    if ("bookingUrl" in value) {
+      current.bookingUrl = text(value.bookingUrl, 500);
+      if (current.bookingUrl) {
+        try {
+          const url = new URL(current.bookingUrl);
+          if (url.protocol !== "https:" || url.username || url.password)
+            throw Error();
+          current.bookingUrl = url.href;
+        } catch {
+          abort(400, "Укажите HTTPS-ссылку на календарь");
+        }
+      }
     }
     for (const key of ["bot", "autoLead", "autoAssign"])
       if (key in value) current[key] = value[key] === true;
@@ -425,8 +551,14 @@ export function createApp({
       .prepare("SELECT status,error FROM outbox WHERE kind='crm' AND thread=?")
       .get(id);
   function noTokens(thread) {
-    const { visitor_token, workspace, remote_id, outcome_version, ...safe } =
-      thread;
+    const {
+      visitor_token,
+      workspace,
+      remote_id,
+      outcome_version,
+      intake_flow,
+      ...safe
+    } = thread;
     return {
       ...safe,
       qualifiers: JSON.parse(thread.qualifiers),
@@ -441,11 +573,17 @@ export function createApp({
   const messageRows = (id, after, notes) =>
     db
       .prepare(
-        `SELECT id,kind,author,body,ts,file_id
-      FROM (SELECT * FROM messages WHERE thread=? AND id>? ${notes ? "" : "AND kind<>'note'"} ORDER BY id DESC LIMIT 250)
-      ORDER BY id`,
+        `SELECT m.id,m.kind,m.author,m.body,m.ts,m.file_id,a.owner,a.version
+      FROM (SELECT * FROM messages WHERE thread=? AND id>? ${notes ? "" : "AND kind<>'note'"} ORDER BY id DESC LIMIT 250) m
+      JOIN threads t ON t.id=m.thread LEFT JOIN avatars a ON a.workspace=t.workspace
+        AND a.owner=CASE WHEN m.kind='bot' THEN 'bot' ELSE m.author_id END
+      ORDER BY m.id`,
       )
-      .all(id, after);
+      .all(id, after)
+      .map(({ owner, version, ...message }) => ({
+        ...message,
+        avatar: avatarUrl(owner, version),
+      }));
 
   app.get("/api/team/inbox", (req, res) => {
     const filter = ["all", "new", "mine", "closed"].includes(req.query.filter)
@@ -513,7 +651,7 @@ export function createApp({
     if ("assignee" in patch) {
       if (
         patch.assignee !== "" &&
-        !members().some((member) => member.id === patch.assignee)
+        !members(req.workspace).some((member) => member.id === patch.assignee)
       )
         abort(400, "Оператор не найден");
       next.assignee = patch.assignee;
@@ -558,6 +696,8 @@ export function createApp({
         body,
         trace(req.body?.requestId),
         file,
+        Date.now(),
+        req.agent.id,
       );
       if (id && kind === "operator") {
         db.prepare(
@@ -651,9 +791,17 @@ export function createApp({
       abort(404, "Диалог недоступен");
     next();
   }
+  app.get("/api/widget/avatars/:owner", (req, res) => {
+    const row = db
+      .prepare("SELECT image FROM avatars WHERE workspace=? AND owner=?")
+      .get(widgetWorkspace(req), req.params.owner);
+    if (!row) abort(404, "Аватар недоступен");
+    res.type("image/jpeg").send(Buffer.from(row.image));
+  });
 
   app.get("/api/widget/config", (req, res) => {
-    const cfg = settings(db, widgetWorkspace(req));
+    const workspace = widgetWorkspace(req);
+    const cfg = settings(db, workspace);
     const online =
       inSchedule(cfg) &&
       (demo ||
@@ -684,6 +832,8 @@ export function createApp({
       color,
       quick,
       online,
+      botName: cfg.botName,
+      botAvatar: avatarUrl("bot", avatarVersion(workspace, "bot")),
       origins: widgetOrigins,
       attachments: !publicDemo,
     });
@@ -701,7 +851,6 @@ export function createApp({
     }
     res.json({ ok: true });
   });
-  const botName = "Бот";
   function bot(thread, content, messageId) {
     if (thread.assignee || thread.handoff) return;
     const cfg = settings(db, thread.workspace);
@@ -712,13 +861,16 @@ export function createApp({
         db,
         thread.id,
         "bot",
-        botName,
+        cfg.botName,
         message,
         "bot:" + messageId,
       );
       if (id) integration.replyToCustomer(thread, id, message);
     }
-    const handoff = /позв(ать|ите) менеджера|оператор|с человеком/.test(input);
+    const handoff =
+      /^(?:оператор|менеджер)[.!]?$|позв(?:ать|ите) (?:менеджера|оператора)|(?:нужен|хочу) оператор|с человеком/.test(
+        input,
+      );
     if (handoff) {
       answer(
         "Передал диалог менеджеру. Можно оставить контакт, чтобы мы ответили, даже если вы уйдёте со страницы.",
@@ -728,9 +880,39 @@ export function createApp({
       ).run(thread.id);
       return;
     }
+    const knowledge = knowledgeAnswer(cfg.knowledge, input);
+    const book =
+      cfg.bookingUrl &&
+      /^(записаться на встречу|забронировать встречу|выбрать время)$/.test(
+        input,
+      );
+    if (book) {
+      answer("Выберите удобное время: " + cfg.bookingUrl);
+      return;
+    }
     if (thread.intake_step >= 0) {
-      const step = cfg.intake[thread.intake_step];
-      const next = cfg.intake[thread.intake_step + 1];
+      const intake = thread.intake_flow
+        ? JSON.parse(thread.intake_flow)
+        : cfg.intake;
+      const step = intake[thread.intake_step];
+      const picked = step?.options.some(
+        (option) => option.toLocaleLowerCase("ru") === input,
+      );
+      if (!picked && knowledge && step) {
+        answer(knowledge + "\n\n" + step.question);
+        return;
+      }
+      if (!picked && /\?\s*$/.test(input) && cfg.knowledge.length) {
+        db.prepare(
+          "UPDATE threads SET handoff=1,intake_step=-1 WHERE id=?",
+        ).run(thread.id);
+        answer(
+          "Передал ваш вопрос и ответы менеджеру. Оставьте контакт для обратной связи.",
+        );
+        return;
+      }
+      const target = followUp(intake, thread.intake_step, input);
+      const next = intake[target];
       const collected = JSON.parse(thread.qualifiers);
       if (step)
         collected.push({ question: step.question, answer: text(content, 350) });
@@ -738,7 +920,7 @@ export function createApp({
         `UPDATE threads SET intake_step=?,qualifiers=?,handoff=?,tag=CASE
         WHEN tag='' AND ?=1 THEN 'подбор решения' ELSE tag END WHERE id=?`,
       ).run(
-        next ? thread.intake_step + 1 : -1,
+        next ? target : -1,
         JSON.stringify(collected),
         next ? 0 : 1,
         next ? 0 : 1,
@@ -747,15 +929,34 @@ export function createApp({
       answer(
         next
           ? next.question
-          : "Спасибо! Передал ответы менеджеру. Оставьте контакт для обратной связи.",
+          : target === "book" && cfg.bookingUrl
+            ? "Спасибо! Передал ответы менеджеру. Выберите удобное время: " +
+              cfg.bookingUrl
+            : "Спасибо! Передал ответы менеджеру. Оставьте контакт для обратной связи.",
       );
       return;
     }
-    if (input === "подобрать решение" && cfg.intake.length) {
+    const first =
+      db
+        .prepare(
+          "SELECT COUNT(*) n FROM messages WHERE thread=? AND kind='visitor'",
+        )
+        .get(thread.id).n === 1;
+    const triggered =
+      first &&
+      cfg.qualificationPath &&
+      thread.channel === "web" &&
+      (thread.path === cfg.qualificationPath ||
+        thread.path.startsWith(cfg.qualificationPath.replace(/\/$/, "") + "/"));
+    if ((input === "подобрать решение" || triggered) && cfg.intake.length) {
       db.prepare(
-        "UPDATE threads SET intake_step=0,qualifiers='[]' WHERE id=?",
-      ).run(thread.id);
-      answer(cfg.intake[0].question);
+        "UPDATE threads SET intake_step=0,qualifiers='[]',intake_flow=? WHERE id=?",
+      ).run(JSON.stringify(cfg.intake), thread.id);
+      answer(
+        knowledge
+          ? knowledge + "\n\n" + cfg.intake[0].question
+          : cfg.intake[0].question,
+      );
       return;
     }
     const rule = cfg.rules.find(({ keywords }) =>
@@ -764,12 +965,19 @@ export function createApp({
         .map((word) => word.trim().toLocaleLowerCase("ru"))
         .some((word) => word && input.includes(word)),
     );
-    const first =
-      db
-        .prepare(
-          "SELECT COUNT(*) n FROM messages WHERE thread=? AND kind='visitor'",
-        )
-        .get(thread.id).n === 1;
+    if (knowledge) {
+      answer(knowledge);
+      return;
+    }
+    if (!rule && cfg.knowledge.length) {
+      db.prepare("UPDATE threads SET handoff=1,intake_step=-1 WHERE id=?").run(
+        thread.id,
+      );
+      answer(
+        "Передал ваш вопрос менеджеру. Оставьте контакт для обратной связи.",
+      );
+      return;
+    }
     if (!rule && !first) return;
     answer(
       rule?.answer ||
@@ -879,11 +1087,27 @@ export function createApp({
     res.status(201).json({ id, token });
   });
   app.get("/api/widget/threads/:thread", widgetThread, (req, res) => {
-    const { status, rating, contact, name, intake_step, handoff } = req.thread;
-    const options =
-      intake_step >= 0
-        ? settings(db, req.workspace).intake[intake_step]?.options || []
-        : [];
+    const { status, rating, contact, name, intake_step, intake_flow, handoff } =
+      req.thread;
+    const cfg = settings(db, req.workspace);
+    const intake = intake_flow ? JSON.parse(intake_flow) : cfg.intake;
+    const options = intake_step >= 0 ? intake[intake_step]?.options || [] : [];
+    const messages = messageRows(req.thread.id, 0, false).map((message) => {
+      const bookingSuffix = "Выберите удобное время: " + cfg.bookingUrl;
+      if (
+        cfg.bookingUrl &&
+        message.kind === "bot" &&
+        message.body.endsWith(bookingSuffix)
+      )
+        return {
+          ...message,
+          body:
+            message.body.slice(0, -bookingSuffix.length).trimEnd() ||
+            "Запись на встречу",
+          bookingUrl: cfg.bookingUrl,
+        };
+      return message;
+    });
     res.json({
       status,
       rating,
@@ -891,7 +1115,7 @@ export function createApp({
       name,
       options,
       handoff: Boolean(handoff),
-      messages: messageRows(req.thread.id, 0, false),
+      messages,
     });
   });
   app.post("/api/widget/threads/:thread/messages", widgetThread, (req, res) => {
@@ -994,6 +1218,8 @@ export function createApp({
           "Файл: " + name,
           "",
           id,
+          Date.now(),
+          req.agent.id,
         );
         if (messageId)
           db.prepare(
@@ -1055,7 +1281,7 @@ export function createApp({
         thread = info("main", id);
       }
       if (channel === "telegram" && /^\/start(?:\s|$)/.test(content)) {
-        const greeting = settings(db, "main").greeting;
+        const { greeting, botName } = settings(db, "main");
         const id = insertMessage(
           db,
           thread.id,

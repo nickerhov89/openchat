@@ -22,6 +22,10 @@ export const defaults = {
   invitePath: "",
   color: "#5345d8",
   bot: true,
+  botName: "Бот",
+  bookingUrl: "",
+  qualificationPath: "",
+  knowledge: [],
   autoLead: false,
   autoAssign: false,
   timezone: "Europe/Moscow",
@@ -80,18 +84,20 @@ export function openStore(filename = ":memory:") {
       source TEXT NOT NULL DEFAULT '', campaign TEXT NOT NULL DEFAULT '', client_id TEXT NOT NULL DEFAULT '',
       created INTEGER NOT NULL, updated INTEGER NOT NULL, read_at INTEGER NOT NULL DEFAULT 0,
       rating INTEGER NOT NULL DEFAULT 0, crm_id TEXT NOT NULL DEFAULT '', deal_id TEXT NOT NULL DEFAULT '',
-      intake_step INTEGER NOT NULL DEFAULT -1, qualifiers TEXT NOT NULL DEFAULT '[]',
+      intake_step INTEGER NOT NULL DEFAULT -1, qualifiers TEXT NOT NULL DEFAULT '[]', intake_flow TEXT NOT NULL DEFAULT '',
       outcome TEXT NOT NULL DEFAULT '', outcome_version INTEGER NOT NULL DEFAULT 0, amount REAL NOT NULL DEFAULT 0, handoff INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS threads_workspace_updated ON threads(workspace,updated DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS threads_remote ON threads(workspace,channel,remote_id) WHERE remote_id<>'';
     CREATE TABLE IF NOT EXISTS messages(
       id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       kind TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL,
-      request_id TEXT NOT NULL DEFAULT '', file_id TEXT NOT NULL DEFAULT '');
+      request_id TEXT NOT NULL DEFAULT '', file_id TEXT NOT NULL DEFAULT '', author_id TEXT NOT NULL DEFAULT '');
     CREATE UNIQUE INDEX IF NOT EXISTS message_idempotency ON messages(thread,kind,request_id) WHERE request_id<>'';
     CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread,id);
     CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       name TEXT NOT NULL, payload BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS avatars(workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+      owner TEXT NOT NULL, image BLOB NOT NULL, version TEXT NOT NULL, PRIMARY KEY(workspace,owner));
     CREATE TABLE IF NOT EXISTS online(workspace TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
       visitor TEXT NOT NULL, ts INTEGER NOT NULL, path TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(workspace,visitor));
     CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, thread TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -112,6 +118,19 @@ export function openStore(filename = ":memory:") {
   if (!columns.includes("qualifiers"))
     db.exec(
       "ALTER TABLE threads ADD COLUMN qualifiers TEXT NOT NULL DEFAULT '[]'",
+    );
+  if (!columns.includes("intake_flow"))
+    db.exec(
+      "ALTER TABLE threads ADD COLUMN intake_flow TEXT NOT NULL DEFAULT ''",
+    );
+  if (
+    !db
+      .prepare("PRAGMA table_info(messages)")
+      .all()
+      .some((column) => column.name === "author_id")
+  )
+    db.exec(
+      "ALTER TABLE messages ADD COLUMN author_id TEXT NOT NULL DEFAULT ''",
     );
   return db;
 }
@@ -166,13 +185,14 @@ export function insertMessage(
   requestId = "",
   fileId = "",
   ts = Date.now(),
+  authorId = "",
 ) {
   const change = db
     .prepare(
-      `INSERT OR IGNORE INTO messages(thread,kind,author,body,ts,request_id,file_id)
-    VALUES (?,?,?,?,?,?,?)`,
+      `INSERT OR IGNORE INTO messages(thread,kind,author,body,ts,request_id,file_id,author_id)
+    VALUES (?,?,?,?,?,?,?,?)`,
     )
-    .run(thread, kind, author, body, ts, requestId, fileId);
+    .run(thread, kind, author, body, ts, requestId, fileId, authorId);
   if (!change.changes) return null;
   db.prepare("UPDATE threads SET updated=MAX(updated,?) WHERE id=?").run(
     ts,
@@ -275,7 +295,20 @@ export function seedDemo(db, workspace) {
       )
       .run(
         workspace,
-        JSON.stringify({ title: "Polza Agency", inviteDelay: 8 }),
+        JSON.stringify({
+          title: "Polza Agency",
+          inviteDelay: 8,
+          knowledge: [
+            {
+              question: "Где хранятся переписки?",
+              answer:
+                "В собственной установке OpenChat переписки хранятся на вашем сервере.",
+            },
+          ],
+          intake: defaults.intake.map((entry, index) =>
+            index === 0 ? { ...entry, targets: ["", "", "handoff"] } : entry,
+          ),
+        }),
         Date.now(),
       );
     if (!exists.changes) return;
