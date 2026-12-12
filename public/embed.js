@@ -3,8 +3,9 @@
   if (!script || window.OpenChat) return;
   const origin = new URL(script.src).origin;
   const frame = document.createElement("iframe");
-  frame.src =
-    origin + "/widget.html?parent=" + encodeURIComponent(location.origin);
+  const widget = new URL("widget.html", script.src);
+  widget.searchParams.set("parent", location.origin);
+  frame.src = widget.href;
   frame.title = "Чат с командой";
   const align = script.dataset.position === "left" ? "left" : "right";
   Object.assign(frame.style, {

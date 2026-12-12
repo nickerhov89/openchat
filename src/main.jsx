@@ -33,6 +33,8 @@ import {
 } from "lucide-react";
 import "./style.css";
 
+const base = import.meta.env.BASE_URL;
+const tabs = ["inbox", "metrics", "settings"];
 const date = (time) =>
   new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "long" }).format(
     time,
@@ -75,7 +77,7 @@ const shade = (value) =>
 
 async function api(path, method = "GET", data, headers = {}) {
   const raw = data instanceof Blob;
-  const response = await fetch("/api" + path, {
+  const response = await fetch(base + "api" + path, {
     method,
     headers: {
       ...(data
@@ -263,7 +265,9 @@ function Workspace({ session, logout }) {
   const [version, bump] = useState(0);
   const reload = () => bump((v) => v + 1);
   const { data: me, error: meError } = usePoll("/team/me", 30000, version);
-  const [view, setView] = useState("inbox");
+  const [view, setView] = useState(() =>
+    tabs.includes(location.hash.slice(1)) ? location.hash.slice(1) : "inbox",
+  );
   const [filter, setFilter] = useState("all");
   const [q, setQ] = useState("");
   const [selected, setSelected] = useState(
@@ -409,7 +413,7 @@ function Workspace({ session, logout }) {
           {session.demo && (
             <a
               className="demo-link"
-              href="/demo-site"
+              href={base + "demo-site"}
               target="_blank"
               rel="noreferrer"
             >
@@ -904,7 +908,7 @@ function Conversation({
           />
           <div className="composer-foot">
             <div>
-              {thread.channel === "web" && !note && (
+              {thread.channel === "web" && !note && me.attachments && (
                 <label className="icon-button upload" title="Прикрепить файл">
                   <Paperclip size={18} />
                   <input
@@ -1251,7 +1255,10 @@ function Settings({ me, action }) {
   const cfg = me.settings;
   const editable = me.user.role === "admin";
   const widgetCode =
-    '<script defer src="' + location.origin + '/embed.js"></script>';
+    '<script defer src="' +
+    location.origin +
+    base.replace(/\/$/, "") +
+    '/embed.js"></script>';
   async function save(e) {
     e.preventDefault();
     const form = Object.fromEntries(new FormData(e.currentTarget));
@@ -1421,7 +1428,7 @@ function Settings({ me, action }) {
             {me.demo && (
               <a
                 className="text-button"
-                href="/demo-site"
+                href={base + "demo-site"}
                 target="_blank"
                 rel="noreferrer"
               >

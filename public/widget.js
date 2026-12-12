@@ -35,7 +35,7 @@
   const select = (node, value) => (node.hidden = !value);
 
   async function call(path, method = "GET", body, raw = false, headers = {}) {
-    const response = await fetch("/api/widget" + path, {
+    const response = await fetch(new URL("api/widget" + path, location.href), {
       method,
       credentials: "same-origin",
       headers: {
@@ -179,7 +179,7 @@
         return button;
       }),
     );
-    select($("attach"), true);
+    select($("attach"), Boolean(cfg?.attachments));
     select($("contact-toggle"), !data.contact);
     select($("contact").elements.question, false);
     if (data.contact) select($("contact"), false);

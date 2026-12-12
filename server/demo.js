@@ -6,6 +6,9 @@ const { app, prune } = createApp({
   db: openStore(),
   env: {
     PORT: String(port),
+    OPENCHAT_PUBLIC_DEMO: process.env.OPENCHAT_PUBLIC_DEMO,
+    OPENCHAT_BASE_PATH: process.env.OPENCHAT_BASE_PATH,
+    OPENCHAT_PROXY: process.env.OPENCHAT_PROXY,
     PUBLIC_ORIGIN: process.env.PUBLIC_ORIGIN || "http://127.0.0.1:" + port,
   },
 });

@@ -1,8 +1,10 @@
 (async () => {
-  const response = await fetch("/api/demo", { method: "POST" });
+  const response = await fetch(new URL("api/demo", location.href), {
+    method: "POST",
+  });
   if (!response.ok) return;
   const script = document.createElement("script");
-  script.src = "/embed.js";
+  script.src = new URL("embed.js", location.href).href;
   script.onload = () => {
     document.getElementById("open").onclick = () => window.OpenChat.open();
   };

@@ -494,3 +494,52 @@ test("automatic routing sends handoffs to an available operator with the fewest 
     new Set([me.id, other.id]),
   );
 });
+
+test("public demo scopes its cookie and disables uploaded files for both sides", async (t) => {
+  const { client, login } = await harness(t, {
+    demo: true,
+    env: {
+      OPENCHAT_BASE_PATH: "/openchat-demo/",
+      OPENCHAT_PUBLIC_DEMO: "1",
+      PUBLIC_ORIGIN: "https://site.example.test",
+    },
+  });
+  const result = await login();
+  assert.match(
+    result.headers.get("set-cookie"),
+    /Path=\/openchat-demo;.*HttpOnly; Secure/,
+  );
+  const team = { cookie: result.cookie };
+  const config = await client("GET", "/api/widget/config", null, team);
+  assert.equal(config.payload.attachments, false);
+  const added = await client(
+    "POST",
+    "/api/widget/threads",
+    { text: "Тест" },
+    team,
+  );
+  const { id, token } = added.payload;
+  const file = Buffer.from("test");
+  const admin = await client(
+    "POST",
+    "/api/team/threads/" + id + "/files",
+    file,
+    team,
+  );
+  assert.equal(admin.status, 403);
+  const visitor = await client(
+    "POST",
+    "/api/widget/threads/" + id + "/files",
+    file,
+    {
+      ...team,
+      authorization: "Bearer " + token,
+    },
+  );
+  assert.equal(visitor.status, 403);
+  assert.equal(
+    (await client("GET", "/api/team/me", null, team)).payload.integrations
+      .telegram,
+    false,
+  );
+});

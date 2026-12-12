@@ -1,4 +1,5 @@
 import express from "express";
+import { basePath } from "../base-path.js";
 import { fileURLToPath } from "node:url";
 import { basename, resolve } from "node:path";
 import { integrations } from "./integrations.js";
@@ -84,6 +85,9 @@ export function createApp({
   fetcher,
 } = {}) {
   const app = express();
+  const prefix = basePath(env.OPENCHAT_BASE_PATH);
+  const publicDemo = demo && env.OPENCHAT_PUBLIC_DEMO === "1";
+  const demoLifetime = publicDemo ? 2 * 3600000 : day;
   const publicOrigin = originValue(
     env.PUBLIC_ORIGIN || "http://127.0.0.1:" + (env.PORT || 3108),
   );
@@ -190,7 +194,7 @@ export function createApp({
     httpOnly: true,
     sameSite: "lax",
     secure: publicOrigin.startsWith("https:"),
-    path: "/",
+    path: prefix === "/" ? "/" : prefix.slice(0, -1),
   };
   function session(req) {
     const key = req.headers.cookie?.match(
@@ -218,10 +222,17 @@ export function createApp({
   app.post("/api/demo", (req, res) => {
     if (!demo) abort(404, "Демо здесь недоступно");
     if (!session(req)) {
-      rate("demo:" + req.ip, 12, day);
+      rate("demo:" + req.ip, publicDemo ? 120 : 12, publicDemo ? 3600000 : day);
+      if (publicDemo) {
+        prune();
+        if (
+          db.prepare("SELECT COUNT(*) count FROM workspaces").get().count >= 200
+        )
+          abort(429, "Сейчас в демо много участников. Загляните чуть позже.");
+      }
       const workspace = uid();
       seedDemo(db, workspace);
-      setSession(res, workspace, null, day);
+      setSession(res, workspace, null, demoLifetime);
     }
     res.json({ ok: true });
   });
@@ -280,6 +291,7 @@ export function createApp({
       demo,
       members: members(),
       integrations: integration.capabilities,
+      attachments: !publicDemo,
       settings: settings(db, req.workspace),
       origins: req.agent.role === "admin" ? widgetOrigins : [],
     }),
@@ -522,10 +534,20 @@ export function createApp({
     res.json({ thread: noTokens(info(req.workspace, next.id)) });
   });
 
+  function limitDemoMessages(id) {
+    if (
+      publicDemo &&
+      db.prepare("SELECT COUNT(*) count FROM messages WHERE thread=?").get(id)
+        .count >= 40
+    )
+      abort(429, "В тестовом диалоге уже 40 сообщений.");
+  }
+
   function agentReply(req, file = "") {
+    limitDemoMessages(req.thread.id);
     const body = file
       ? "Файл: " + req.fileName
-      : needText(req.body?.text, 4000);
+      : needText(req.body?.text, publicDemo ? 1000 : 4000);
     const kind = !file && req.body?.note ? "note" : "operator";
     return transaction(db, () => {
       const id = insertMessage(
@@ -663,6 +685,7 @@ export function createApp({
       quick,
       online,
       origins: widgetOrigins,
+      attachments: !publicDemo,
     });
   });
   app.post("/api/widget/presence", (req, res) => {
@@ -804,8 +827,15 @@ export function createApp({
   }
   app.post("/api/widget/threads", (req, res) => {
     const workspace = widgetWorkspace(req);
-    rate("new:" + req.ip, 15, 5 * 60000);
-    const content = needText(req.body?.text, 4000);
+    rate("new:" + req.ip, publicDemo ? 90 : 15, 5 * 60000);
+    if (
+      publicDemo &&
+      db
+        .prepare("SELECT COUNT(*) count FROM threads WHERE workspace=?")
+        .get(workspace).count >= 12
+    )
+      abort(429, "В этой демо-сессии уже 12 диалогов.");
+    const content = needText(req.body?.text, publicDemo ? 1000 : 4000);
     const requestedId = req.body?.conversationId;
     const requestedToken = req.body?.token;
     const supplied =
@@ -866,7 +896,8 @@ export function createApp({
   });
   app.post("/api/widget/threads/:thread/messages", widgetThread, (req, res) => {
     rate("visitor:" + req.ip + ":" + req.thread.id, 22);
-    const content = needText(req.body?.text, 4000);
+    limitDemoMessages(req.thread.id);
+    const content = needText(req.body?.text, publicDemo ? 1000 : 4000);
     const id = transaction(db, () =>
       receive(req.thread, content, trace(req.body?.requestId)),
     );
@@ -910,6 +941,10 @@ export function createApp({
     res.json({ ok: true });
   });
 
+  function allowFiles(req, res, next) {
+    if (publicDemo) abort(403, "Вложения доступны в собственной установке");
+    next();
+  }
   const rawFile = express.raw({
     type: "application/octet-stream",
     limit: "3mb",
@@ -979,13 +1014,18 @@ export function createApp({
       .type("application/octet-stream")
       .send(Buffer.from(row.payload));
   }
-  app.post("/api/team/threads/:thread/files", teamThread, rawFile, (req, res) =>
-    file(req, res, false),
+  app.post(
+    "/api/team/threads/:thread/files",
+    teamThread,
+    allowFiles,
+    rawFile,
+    (req, res) => file(req, res, false),
   );
   app.get("/api/team/threads/:thread/files/:file", teamThread, download);
   app.post(
     "/api/widget/threads/:thread/files",
     widgetThread,
+    allowFiles,
     rawFile,
     (req, res) => file(req, res, true),
   );
@@ -1076,7 +1116,9 @@ export function createApp({
     db.prepare("DELETE FROM sessions WHERE expires<=?").run(now);
     db.prepare("DELETE FROM online WHERE ts<?").run(now - 5 * 60000);
     if (demo)
-      db.prepare("DELETE FROM workspaces WHERE created<?").run(now - day);
+      db.prepare("DELETE FROM workspaces WHERE created<?").run(
+        now - demoLifetime,
+      );
   }
   return { app, db, integration, prune };
 }

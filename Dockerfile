@@ -2,7 +2,9 @@ FROM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
-COPY index.html ./
+COPY index.html vite.config.js base-path.js ./
+ARG OPENCHAT_BASE_PATH=/
+ENV OPENCHAT_BASE_PATH=$OPENCHAT_BASE_PATH
 COPY src ./src
 COPY public ./public
 RUN npm run build && npm prune --omit=dev
@@ -14,7 +16,7 @@ COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
 COPY --chown=node:node public ./public
 COPY --chown=node:node server ./server
-COPY --chown=node:node package.json ./
+COPY --chown=node:node package.json base-path.js ./
 RUN mkdir /app/data && chown node:node /app/data
 USER node
 EXPOSE 3108
