@@ -307,6 +307,27 @@ export function seedDemo(db, workspace) {
         JSON.stringify({
           title: "Polza Agency",
           inviteDelay: 8,
+          campaigns: [
+            {
+              id: "fcab874d359e45fab42411b3019b760e",
+              name: "Демо · расчёт стоимости",
+              template: "price",
+              enabled: true,
+              prompt: "Помочь рассчитать стоимость под вашу задачу?",
+              button: "Рассчитать стоимость",
+              path: "",
+              source: "openchat_demo",
+              utm: "proactive",
+              event: "",
+              delay: 3,
+              depth: 50,
+              trigger: "delay",
+              availability: "any",
+              display: "invite",
+              control: 0,
+              flow: null,
+            },
+          ],
           knowledge: [
             {
               question: "Где хранятся переписки?",
